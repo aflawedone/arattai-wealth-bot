@@ -595,21 +595,9 @@ def search_companies(query: str, limit: int = 5) -> tuple[list[dict[str, Any]], 
         raise ValueError("Search query cannot be empty.")
 
     def _fetch() -> list[dict[str, Any]]:
-        resp = requests.get(
-            "https://query2.finance.yahoo.com/v1/finance/search",
-            params={
-                "q": cleaned,
-                "quotesCount": max(10, limit * 3),
-                "newsCount": 0,
-                "enableFuzzyQuery": True,
-            },
-            headers=REQUEST_HEADERS,
-            timeout=6,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        raw_quotes = payload.get("quotes") if isinstance(payload, dict) else []
-        parsed = _normalize_search_quotes(raw_quotes or [], limit=limit)
+        search_obj = yf.Search(cleaned, max_results=max(10, limit * 3), news_count=0)
+        raw_quotes = getattr(search_obj, "quotes", None) or []
+        parsed = _normalize_search_quotes(raw_quotes, limit=limit)
         if not parsed:
             raise ValueError(f"No matches returned for '{cleaned}'.")
         return parsed
