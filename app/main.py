@@ -147,6 +147,8 @@ async def lifespan(app: FastAPI):
     init_db()
 
     ptb_app: Optional[Application] = None
+    webhook_registered = False
+    webhook_error: Optional[str] = None
     if settings.TELEGRAM_BOT_TOKEN:
         ptb_app = Application.builder().token(settings.TELEGRAM_BOT_TOKEN).build()
         register_handlers(ptb_app)
@@ -160,8 +162,10 @@ async def lifespan(app: FastAPI):
                 if settings.WEBHOOK_SECRET:
                     kwargs["secret_token"] = settings.WEBHOOK_SECRET
                 await ptb_app.bot.set_webhook(**kwargs)
+                webhook_registered = True
                 logger.info("Telegram webhook registered at %s", webhook_endpoint)
             except Exception as exc:
+                webhook_error = str(exc)
                 logger.warning("Failed to set Telegram webhook (continuing startup): %s", exc)
     else:
         logger.warning("TELEGRAM_BOT_TOKEN not set; running FastAPI health/API server without active bot token.")
@@ -179,6 +183,8 @@ async def lifespan(app: FastAPI):
 
     app.state.ptb_app = ptb_app
     app.state.scheduler = scheduler
+    app.state.webhook_registered = webhook_registered
+    app.state.webhook_error = webhook_error
 
     try:
         yield
@@ -221,6 +227,8 @@ async def health() -> dict[str, Any]:
         "database_backend": backend,
         "database_error": db_err,
         "bot_configured": ptb_app is not None,
+        "webhook_registered": bool(getattr(app.state, "webhook_registered", False)),
+        "webhook_error": getattr(app.state, "webhook_error", None),
         "scheduler_running": bool(scheduler and scheduler.running),
         "timestamp_ist": now_ist,
     }

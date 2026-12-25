@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -13,6 +15,8 @@ load_dotenv(".env.local")
 load_dotenv(".env")
 
 logger = logging.getLogger(__name__)
+
+_TELEGRAM_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 
 
 def _normalize_database_url(raw_url: str) -> str:
@@ -25,6 +29,26 @@ def _normalize_database_url(raw_url: str) -> str:
     if cleaned.startswith("postgresql://"):
         return "postgresql+psycopg2://" + cleaned[len("postgresql://") :]
     return cleaned
+
+
+def _normalize_webhook_secret(raw_secret: str) -> str:
+    """Ensure WEBHOOK_SECRET conforms to Telegram's [A-Za-z0-9_-]{1,256} rule (e.g. Render generateValue base64)."""
+    cleaned = (raw_secret or "").strip()
+    if not cleaned:
+        return ""
+    if _TELEGRAM_SECRET_RE.fullmatch(cleaned):
+        return cleaned
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+
+def _normalize_webhook_url(raw_url: str, fallback_url: str = "") -> str:
+    """Ensure WEBHOOK_URL includes https:// scheme and no trailing slash."""
+    cleaned = (raw_url or "").strip() or (fallback_url or "").strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
+    return cleaned.rstrip("/")
 
 
 def _parse_optional_int(raw_val: str, var_name: str) -> Optional[int]:
@@ -63,14 +87,14 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         raw_db = os.getenv("DATABASE_URL", "").strip()
-        webhook_url = (
-            os.getenv("WEBHOOK_URL", "").strip()
-            or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        webhook_url = _normalize_webhook_url(
+            os.getenv("WEBHOOK_URL", ""),
+            os.getenv("RENDER_EXTERNAL_URL", ""),
         )
         return cls(
             TELEGRAM_BOT_TOKEN=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             WEBHOOK_URL=webhook_url,
-            WEBHOOK_SECRET=os.getenv("WEBHOOK_SECRET", "").strip(),
+            WEBHOOK_SECRET=_normalize_webhook_secret(os.getenv("WEBHOOK_SECRET", "")),
             DATABASE_URL=_normalize_database_url(raw_db),
             DATABASE_IS_CONFIGURED=bool(raw_db),
             ALLOWED_TELEGRAM_USER_ID=_parse_optional_int(
