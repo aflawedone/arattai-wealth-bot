@@ -199,10 +199,13 @@ async def lifespan(app: FastAPI):
     scheduler.start()
     logger.info("APScheduler started (Mon-Fri 09:00 %s).", settings.TIMEZONE)
 
+    db_ok, _, db_err = await asyncio.to_thread(check_db_health)
     app.state.ptb_app = ptb_app
     app.state.scheduler = scheduler
     app.state.webhook_registered = webhook_registered
     app.state.webhook_error = webhook_error
+    app.state.db_health_cache = (db_ok, "PostgreSQL (Neon)" if settings.DATABASE_IS_CONFIGURED else "SQLite (Local)", db_err)
+    app.state.db_health_checked_at = datetime.now(ZoneInfo(settings.TIMEZONE))
 
     try:
         yield
@@ -232,12 +235,22 @@ async def root() -> dict[str, str]:
 
 
 @app.get("/health")
-async def health() -> dict[str, Any]:
-    """UptimeRobot keep-alive and Render healthcheck endpoint."""
-    db_ok, backend, db_err = await asyncio.to_thread(check_db_health)
+async def health(db: bool = False) -> dict[str, Any]:
+    """UptimeRobot keep-alive and Render healthcheck endpoint (throttles Neon DB probes to preserve free CU-hrs)."""
+    now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
+    cached_health = getattr(app.state, "db_health_cache", None)
+    checked_at = getattr(app.state, "db_health_checked_at", None)
+    cache_expired = checked_at is None or (now_ist - checked_at).total_seconds() >= 21600
+
+    if db or cached_health is None or cache_expired:
+        db_ok, backend, db_err = await asyncio.to_thread(check_db_health)
+        app.state.db_health_cache = (db_ok, backend, db_err)
+        app.state.db_health_checked_at = now_ist
+    else:
+        db_ok, backend, db_err = cached_health
+
     scheduler: Optional[AsyncIOScheduler] = getattr(app.state, "scheduler", None)
     ptb_app: Optional[Application] = getattr(app.state, "ptb_app", None)
-    now_ist = datetime.now(ZoneInfo(settings.TIMEZONE)).isoformat()
 
     return {
         "status": "ok",
@@ -248,7 +261,7 @@ async def health() -> dict[str, Any]:
         "webhook_registered": bool(getattr(app.state, "webhook_registered", False)),
         "webhook_error": getattr(app.state, "webhook_error", None),
         "scheduler_running": bool(scheduler and scheduler.running),
-        "timestamp_ist": now_ist,
+        "timestamp_ist": now_ist.isoformat(),
     }
 
 
