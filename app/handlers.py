@@ -1,4 +1,4 @@
-"""Telegram Bot CommandHandlers with strict single-user authorization middleware."""
+"""Telegram Bot CommandHandlers, inline interactive menus, and single-user authorization."""
 
 from __future__ import annotations
 
@@ -7,12 +7,19 @@ import html
 import logging
 from datetime import date, datetime
 from functools import wraps
-from typing import Any, Callable, Coroutine
+from typing import Any, Callable, Coroutine, Optional
 from zoneinfo import ZoneInfo
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from app import config
 from app.database import add_holding, check_db_health, get_active_holdings
@@ -50,6 +57,124 @@ def _esc(value: Any) -> str:
     return html.escape(str(value))
 
 
+def _set_awaiting(context: ContextTypes.DEFAULT_TYPE, mode: Optional[str]) -> None:
+    """Safely set or clear interactive prompt state on context.user_data."""
+    user_data = getattr(context, "user_data", None)
+    if isinstance(user_data, dict):
+        if mode is None:
+            user_data.pop("awaiting", None)
+        else:
+            user_data["awaiting"] = mode
+
+
+def _get_awaiting(context: ContextTypes.DEFAULT_TYPE) -> Optional[str]:
+    user_data = getattr(context, "user_data", None)
+    if isinstance(user_data, dict):
+        return user_data.get("awaiting")
+    return None
+
+
+def _main_menu_keyboard() -> InlineKeyboardMarkup:
+    """Interactive inline button dashboard for one-tap mobile navigation."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔮 Predict Stock", callback_data="prompt:predict"),
+                InlineKeyboardButton("🔍 Screen Sector", callback_data="prompt:screen"),
+            ],
+            [
+                InlineKeyboardButton("📈 Macro Trends", callback_data="cmd:trends"),
+                InlineKeyboardButton("🏦 Active IPOs", callback_data="cmd:ipo"),
+            ],
+            [
+                InlineKeyboardButton("🪙 Gold / FD / RD", callback_data="cmd:rates"),
+                InlineKeyboardButton("🥧 Capital Split", callback_data="prompt:allocate"),
+            ],
+            [
+                InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
+                InlineKeyboardButton("💼 My Portfolio", callback_data="cmd:portfolio"),
+            ],
+            [
+                InlineKeyboardButton("🧾 Tax Calculator", callback_data="prompt:tax"),
+            ],
+        ]
+    )
+
+
+def _back_to_menu_keyboard(extra_rows: Optional[list[list[InlineKeyboardButton]]] = None) -> InlineKeyboardMarkup:
+    rows = list(extra_rows or [])
+    rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _predict_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("TCS.NS", callback_data="run:predict:TCS.NS"),
+                InlineKeyboardButton("INFY.NS", callback_data="run:predict:INFY.NS"),
+                InlineKeyboardButton("RELIANCE.NS", callback_data="run:predict:RELIANCE.NS"),
+            ],
+            [
+                InlineKeyboardButton("HDFCBANK.NS", callback_data="run:predict:HDFCBANK.NS"),
+                InlineKeyboardButton("NVDA", callback_data="run:predict:NVDA"),
+                InlineKeyboardButton("AAPL", callback_data="run:predict:AAPL"),
+            ],
+        ]
+    )
+
+
+def _screen_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("IT", callback_data="run:screen:IT"),
+                InlineKeyboardButton("US_TECH", callback_data="run:screen:US_TECH"),
+                InlineKeyboardButton("BANKING", callback_data="run:screen:BANKING"),
+            ],
+            [
+                InlineKeyboardButton("PHARMA", callback_data="run:screen:PHARMA"),
+                InlineKeyboardButton("AUTO", callback_data="run:screen:AUTO"),
+                InlineKeyboardButton("FMCG", callback_data="run:screen:FMCG"),
+            ],
+            [
+                InlineKeyboardButton("ENERGY", callback_data="run:screen:ENERGY"),
+                InlineKeyboardButton("METALS", callback_data="run:screen:METALS"),
+            ],
+        ]
+    )
+
+
+def _allocate_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("₹50K • Low Risk", callback_data="run:allocate:50000:low"),
+                InlineKeyboardButton("₹1L • Moderate", callback_data="run:allocate:100000:moderate"),
+            ],
+            [
+                InlineKeyboardButton("₹2.5L • High Risk", callback_data="run:allocate:250000:high"),
+                InlineKeyboardButton("₹5L • Moderate", callback_data="run:allocate:500000:moderate"),
+            ],
+        ]
+    )
+
+
+def _tax_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("Equity LTCG Sample", callback_data="run:tax:eq_ltcg"),
+                InlineKeyboardButton("Equity STCG Sample", callback_data="run:tax:eq_stcg"),
+            ],
+            [
+                InlineKeyboardButton("Gold ETF Sample", callback_data="run:tax:gold_stcg"),
+                InlineKeyboardButton("FD + TDS Sample", callback_data="run:tax:fd_tds"),
+            ],
+        ]
+    )
+
+
 def authorized_only(
     func: Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, Any]],
 ) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, Any]]:
@@ -61,8 +186,12 @@ def authorized_only(
         allowed_id = config.settings.ALLOWED_TELEGRAM_USER_ID
         if allowed_id is None or user is None or user.id != allowed_id:
             logger.warning("Unauthorized Telegram request blocked (user_id=%s)", getattr(user, "id", None))
-            if update.effective_message:
-                await update.effective_message.reply_text(
+            cb_query = getattr(update, "callback_query", None)
+            eff_msg = getattr(update, "effective_message", None)
+            if cb_query is not None:
+                await cb_query.answer("⛔ Unauthorized access.", show_alert=True)
+            elif eff_msg is not None:
+                await eff_msg.reply_text(
                     "⛔ Unauthorized access. This Arth-AI instance is locked to its configured owner."
                 )
             return None
@@ -71,48 +200,58 @@ def authorized_only(
     return wrapper
 
 
+def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str]) -> str:
+    """Build clean mobile-friendly /start dashboard text with tap-to-copy examples."""
+    lines = [
+        "<b>Arth-AI — Personal Wealth, Stock &amp; Tax Assistant</b>",
+        f"💼 <b>Tracked Holdings:</b> {holdings_count} active  |  ⏰ <b>Briefing:</b> Mon–Fri 9:00 AM IST",
+    ]
+    if not db_ok:
+        lines.append(f"⚠️ <i>Storage temporarily unavailable ({_esc(db_err or 'retrying')})</i>")
+
+    lines.extend(
+        [
+            "",
+            "👇 <b>Tap a button below</b> or copy/tap any example:",
+            "",
+            "• <b>Stock Forecast &amp; Chart</b> → /predict",
+            "   Ex: <code>/predict TCS</code> or <code>/predict NVDA</code>",
+            "• <b>Fundamental Screener</b> → /screen",
+            "   Ex: <code>/screen IT</code> or <code>/screen US_TECH</code>",
+            "• <b>Sector Momentum</b> → /trends",
+            "• <b>Active Mainboard IPOs</b> → /ipo",
+            "• <b>Gold, Silver &amp; PSU FD/RD</b> → /rates",
+            "• <b>Asset Allocation Chart</b> → /allocate",
+            "   Ex: <code>/allocate 100000 moderate</code>",
+            "• <b>Log a Buy Trade</b> → /buy",
+            "   Ex: <code>/buy INFY.NS 20 1520 2024-06-10</code>",
+            "• <b>Live Portfolio P&amp;L</b> → /portfolio",
+            "• <b>Budget 2024 Tax Calc</b> → /tax",
+            "   Ex: <code>/tax INFY.NS</code> or <code>/tax 1500 2100 50 400 equity</code>",
+        ]
+    )
+    return "\n".join(lines)
+
+
 @authorized_only
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start and /help: display command menu and verify 24/7 DB connection."""
-    db_ok, backend, db_err = await asyncio.to_thread(check_db_health)
+    """Handle /start and /help: display interactive menu + examples (verifies DB silently)."""
+    _set_awaiting(context, None)
+    db_ok, _, db_err = await asyncio.to_thread(check_db_health)
     holdings = await asyncio.to_thread(get_active_holdings) if db_ok else []
-    db_status = f"🟢 Connected ({_esc(backend)})" if db_ok else f"🔴 Disconnected ({_esc(db_err or 'error')})"
-
-    msg = (
-        "<b>Arth-AI — 24/7 Personal Wealth, Stock &amp; Tax Bot</b>\n\n"
-        f"<b>Database:</b> {db_status}\n"
-        f"<b>Tracked Holdings:</b> {len(holdings)} active\n"
-        f"<b>Daily Briefing:</b> Mon–Fri @ 09:00 AM IST\n\n"
-        "<b>Available Commands:</b>\n"
-        "• <code>/predict &lt;ticker&gt;</code> — Technicals, Ridge 15D forecast &amp; dark-mode chart\n"
-        "• <code>/screen &lt;sector&gt;</code> — Top 3 stocks (ROE &gt;15%, D/E &lt;1, EPS+ )\n"
-        "• <code>/trends</code> — 30D/90D momentum across global &amp; Indian ETFs\n"
-        "• <code>/ipo</code> — Active NSE Mainboard IPOs &amp; QIB/OFS scoring\n"
-        "• <code>/rates</code> — Live GOLDBEES/SILVERBEES, PSU FD &amp; RD returns\n"
-        "• <code>/allocate &lt;amount&gt; &lt;risk&gt;</code> — Portfolio split + Donut chart\n"
-        "• <code>/buy &lt;sym&gt; &lt;qty&gt; &lt;price&gt; [YYYY-MM-DD]</code> — Log holding to DB\n"
-        "• <code>/portfolio</code> — Live CMP, unrealized P&amp;L &amp; holding days\n"
-        "• <code>/tax &lt;sym&gt;</code> or <code>/tax &lt;buy&gt; &lt;sell&gt; &lt;qty&gt; &lt;days&gt; [equity|gold|fd]</code>"
+    msg = _build_start_text(len(holdings), db_ok, db_err)
+    await update.effective_message.reply_text(
+        msg,
+        parse_mode=ParseMode.HTML,
+        reply_markup=_main_menu_keyboard(),
     )
-    await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
-@authorized_only
-async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /predict <ticker>: send technical/ML analysis and dark-mode price+forecast PNG."""
-    if not context.args:
-        await update.effective_message.reply_text(
-            "Usage: <code>/predict TCS.NS</code> or <code>/predict NVDA</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    raw_ticker = context.args[0].strip()
-    status_msg = await update.effective_message.reply_text(
+async def _execute_predict(target_msg: Message, raw_ticker: str) -> None:
+    status_msg = await target_msg.reply_text(
         f"⏳ Running quant &amp; Ridge 15D forecast for <b>{_esc(raw_ticker.upper())}</b>...",
         parse_mode=ParseMode.HTML,
     )
-
     try:
         analysis = await asyncio.to_thread(analyze_stock, raw_ticker)
         chart_buf = await asyncio.to_thread(
@@ -150,43 +289,68 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"<b>Support / Resistance:</b> {cur} {analysis['support']:,.2f} / {cur} {analysis['resistance']:,.2f}\n"
             f"<b>Fundamentals:</b> P/E {pe_str}  •  ROE {roe_str}  •  D/E {de_str}"
         )
-
         sentiment = analysis.get("sentiment") or {}
         if sentiment.get("sentiment") and sentiment["sentiment"] != "N/A":
             caption += f"\n<b>Finnhub News Sentiment:</b> {_esc(sentiment['sentiment'])}"
 
-        await update.effective_message.reply_photo(
+        safe_sym = analysis["symbol"][:24]
+        markup = _back_to_menu_keyboard(
+            [
+                [
+                    InlineKeyboardButton("🔄 Refresh", callback_data=f"run:predict:{safe_sym}"),
+                    InlineKeyboardButton("🔮 Another Stock", callback_data="prompt:predict"),
+                ]
+            ]
+        )
+
+        await target_msg.reply_photo(
             photo=chart_buf,
             caption=caption[:1020],
             parse_mode=ParseMode.HTML,
+            reply_markup=markup,
         )
         await status_msg.delete()
     except Exception as exc:
         logger.exception("/predict failed for %s", raw_ticker)
         await status_msg.edit_text(
-            f"❌ Could not analyze <b>{_esc(raw_ticker.upper())}</b>: {_esc(exc)}",
+            f"❌ Could not analyze <b>{_esc(raw_ticker.upper())}</b>: {_esc(exc)}\n\n"
+            f"Try e.g. <code>/predict TCS.NS</code> or <code>/predict NVDA</code>",
             parse_mode=ParseMode.HTML,
+            reply_markup=_predict_help_markup(),
         )
+
+
+def _predict_usage_text() -> str:
+    return (
+        "<b>🔮 Stock Technicals &amp; 15-Day Forecast</b>\n\n"
+        "<b>How to use:</b>\n"
+        "• Indian stocks (auto-adds <code>.NS</code>): <code>/predict TCS</code> or <code>/predict RELIANCE.NS</code>\n"
+        "• US stocks: <code>/predict NVDA</code> or <code>/predict AAPL</code>\n\n"
+        "<i>Tap a quick example below, or just reply with any ticker symbol (e.g.</i> <code>INFY</code><i>):</i>"
+    )
 
 
 @authorized_only
-async def screen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /screen <sector>: filter sector stocks by ROE > 15%, D/E < 1.0, EPS growth > 0."""
-    sectors_list = ", ".join(sorted(SECTOR_UNIVERSES.keys()))
+async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /predict <ticker>: send technical/ML analysis and dark-mode price+forecast PNG."""
     if not context.args:
+        _set_awaiting(context, "predict")
         await update.effective_message.reply_text(
-            f"Usage: <code>/screen IT</code> or <code>/screen US_TECH</code>\n"
-            f"<b>Sectors:</b> {_esc(sectors_list)}",
+            _predict_usage_text(),
             parse_mode=ParseMode.HTML,
+            reply_markup=_predict_help_markup(),
         )
         return
 
-    sector_input = "_".join(context.args)
-    status_msg = await update.effective_message.reply_text(
+    _set_awaiting(context, None)
+    await _execute_predict(update.effective_message, context.args[0].strip())
+
+
+async def _execute_screen(target_msg: Message, sector_input: str) -> None:
+    status_msg = await target_msg.reply_text(
         f"🔍 Screening <b>{_esc(sector_input.upper())}</b> fundamentals...",
         parse_mode=ParseMode.HTML,
     )
-
     try:
         result = await asyncio.to_thread(screen_sector, sector_input)
         picks = result.get("top_picks", [])
@@ -194,6 +358,7 @@ async def screen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await status_msg.edit_text(
                 f"No companies passed screening criteria in <b>{_esc(result['sector'])}</b> right now.",
                 parse_mode=ParseMode.HTML,
+                reply_markup=_screen_help_markup(),
             )
             return
 
@@ -218,19 +383,58 @@ async def screen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if not result.get("strict_criteria_met_for_all"):
             lines.append("\n<i>Note: Includes top near-qualifying sector leaders where Yahoo Finance data was sparse or D/E &gt;= 1.0.</i>")
 
-        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        buttons = [
+            [
+                InlineKeyboardButton(f"🔮 Predict {p['symbol']}", callback_data=f"run:predict:{p['symbol'][:24]}")
+                for p in picks[:2]
+            ]
+        ]
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(buttons),
+        )
     except Exception as exc:
         logger.exception("/screen failed for %s", sector_input)
         await status_msg.edit_text(
             f"❌ Screening failed: {_esc(exc)}",
             parse_mode=ParseMode.HTML,
+            reply_markup=_screen_help_markup(),
         )
 
 
+def _screen_usage_text() -> str:
+    sectors_list = ", ".join(sorted(SECTOR_UNIVERSES.keys()))
+    return (
+        "<b>🔍 Fundamental Stock Screener</b>\n"
+        "<i>Screens for ROE &gt; 15%, Debt/Equity &lt; 1.0, and positive EPS growth.</i>\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>/screen IT</code>\n"
+        "• <code>/screen US_TECH</code>\n"
+        "• <code>/screen PHARMA</code>\n"
+        f"<b>Supported:</b> {_esc(sectors_list)}\n\n"
+        "<i>Tap a sector button below or reply with a sector name:</i>"
+    )
+
+
 @authorized_only
-async def trends_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /trends: compare 30D/90D momentum across global and Indian sector ETFs."""
-    status_msg = await update.effective_message.reply_text(
+async def screen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /screen <sector>: filter sector stocks by ROE > 15%, D/E < 1.0, EPS growth > 0."""
+    if not context.args:
+        _set_awaiting(context, "screen")
+        await update.effective_message.reply_text(
+            _screen_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_screen_help_markup(),
+        )
+        return
+
+    _set_awaiting(context, None)
+    await _execute_screen(update.effective_message, "_".join(context.args))
+
+
+async def _execute_trends(target_msg: Message) -> None:
+    status_msg = await target_msg.reply_text(
         "📈 Analyzing 30D &amp; 90D momentum across global &amp; Indian sectors...",
         parse_mode=ParseMode.HTML,
     )
@@ -238,7 +442,10 @@ async def trends_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         data = await asyncio.to_thread(analyze_macro_trends)
         ranked = data.get("ranked_sectors", [])
         if not ranked:
-            await status_msg.edit_text("❌ Unable to fetch sector ETF momentum right now.")
+            await status_msg.edit_text(
+                "❌ Unable to fetch sector ETF momentum right now.",
+                reply_markup=_back_to_menu_keyboard(),
+            )
             return
 
         top = data["top_sector"]
@@ -261,16 +468,31 @@ async def trends_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             for news in macro_news[:2]:
                 lines.append(f"• {_esc(news['headline'])}")
 
-        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [[InlineKeyboardButton("🔄 Refresh Trends", callback_data="cmd:trends")]]
+            ),
+        )
     except Exception as exc:
         logger.exception("/trends failed")
-        await status_msg.edit_text(f"❌ Trends analysis failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ Trends analysis failed: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
 
 
 @authorized_only
-async def ipo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /ipo: evaluate active NSE Mainboard IPOs on QIB, Fresh/OFS & P/E."""
-    status_msg = await update.effective_message.reply_text("🏦 Checking NSE Mainboard IPO feeds...")
+async def trends_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /trends: compare 30D/90D momentum across global and Indian sector ETFs."""
+    _set_awaiting(context, None)
+    await _execute_trends(update.effective_message)
+
+
+async def _execute_ipo(target_msg: Message) -> None:
+    status_msg = await target_msg.reply_text("🏦 Checking NSE Mainboard IPO feeds...")
     try:
         payload, cache_source = await asyncio.to_thread(fetch_active_ipos)
         ipos = payload.get("ipos", [])
@@ -298,16 +520,34 @@ async def ipo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     f"  <i>{_esc(notes_s)}</i>"
                 )
 
-        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [[InlineKeyboardButton("🔄 Refresh IPOs", callback_data="cmd:ipo")]]
+            ),
+        )
     except Exception as exc:
         logger.exception("/ipo failed")
-        await status_msg.edit_text(f"❌ IPO lookup failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ IPO lookup failed: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
 
 
 @authorized_only
-async def rates_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /rates: Gold/Silver ETFs, top PSU Bank FD rates, and quarterly-compounded RD returns."""
-    status_msg = await update.effective_message.reply_text("🪙 Fetching Gold/Silver ETFs &amp; PSU FD rates...", parse_mode=ParseMode.HTML)
+async def ipo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /ipo: evaluate active NSE Mainboard IPOs on QIB, Fresh/OFS & P/E."""
+    _set_awaiting(context, None)
+    await _execute_ipo(update.effective_message)
+
+
+async def _execute_rates(target_msg: Message) -> None:
+    status_msg = await target_msg.reply_text(
+        "🪙 Fetching Gold/Silver ETFs &amp; PSU FD rates...",
+        parse_mode=ParseMode.HTML,
+    )
     try:
         metals, (fd_rates, fd_source) = await asyncio.gather(
             asyncio.to_thread(fetch_gold_silver_rates),
@@ -351,28 +591,33 @@ async def rates_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"Maturity <b>Rs {rd_3y['maturity_amount']:,.0f}</b> (+Rs {rd_3y['interest_earned']:,.0f})"
         )
 
-        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [[InlineKeyboardButton("🔄 Refresh Rates", callback_data="cmd:rates")]]
+            ),
+        )
     except Exception as exc:
         logger.exception("/rates failed")
-        await status_msg.edit_text(f"❌ Rates lookup failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(
+            f"❌ Rates lookup failed: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
 
 
 @authorized_only
-async def allocate_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /allocate <amount> <risk>: split capital and attach dark-mode Donut PNG chart."""
-    if len(context.args) < 2:
-        await update.effective_message.reply_text(
-            "Usage: <code>/allocate 100000 moderate</code>\nRisk options: <code>low</code>, <code>moderate</code>, <code>high</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
+async def rates_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /rates: Gold/Silver ETFs, top PSU Bank FD rates, and quarterly-compounded RD returns."""
+    _set_awaiting(context, None)
+    await _execute_rates(update.effective_message)
 
-    raw_amount = context.args[0].replace(",", "").strip()
-    raw_risk = context.args[1].strip().lower()
 
+async def _execute_allocate(target_msg: Message, raw_amount: str, raw_risk: str) -> None:
     try:
-        amount = float(raw_amount)
-        plan = build_allocation_plan(amount, raw_risk)
+        amount = float(raw_amount.replace(",", "").strip())
+        plan = build_allocation_plan(amount, raw_risk.strip().lower())
         chart_buf = await asyncio.to_thread(
             generate_allocation_donut_chart,
             amount=plan["amount"],
@@ -389,38 +634,68 @@ async def allocate_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"• <b>{_esc(bucket['label'])}:</b> {bucket['pct']:.0f}% → <b>Rs {bucket['amount']:,.0f}</b>"
             )
 
-        await update.effective_message.reply_photo(
+        await target_msg.reply_photo(
             photo=chart_buf,
             caption="\n".join(lines)[:1020],
             parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [[InlineKeyboardButton("🥧 Try Another Split", callback_data="prompt:allocate")]]
+            ),
         )
     except ValueError as exc:
-        await update.effective_message.reply_text(f"⚠️ {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await target_msg.reply_text(
+            f"⚠️ {_esc(exc)}\n\nExample: <code>/allocate 100000 moderate</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_allocate_help_markup(),
+        )
     except Exception as exc:
         logger.exception("/allocate failed")
-        await update.effective_message.reply_text(f"❌ Allocation error: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await target_msg.reply_text(
+            f"❌ Allocation error: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_allocate_help_markup(),
+        )
+
+
+def _allocate_usage_text() -> str:
+    return (
+        "<b>🥧 Capital Allocation &amp; Donut Chart</b>\n\n"
+        "<b>Format:</b> <code>/allocate &lt;amount&gt; &lt;risk&gt;</code>\n"
+        "<b>Risk options:</b> <code>low</code>, <code>moderate</code>, <code>high</code>\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>/allocate 100000 moderate</code>\n"
+        "• <code>/allocate 500000 high</code>\n"
+        "• <code>/allocate 50000 low</code>\n\n"
+        "<i>Tap a preset below or reply with amount &amp; risk (e.g.</i> <code>150000 moderate</code><i>):</i>"
+    )
 
 
 @authorized_only
-async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /buy <symbol> <qty> <buy_price> [YYYY-MM-DD]: log purchase to portfolio_holdings."""
-    if len(context.args) < 3:
+async def allocate_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /allocate <amount> <risk>: split capital and attach dark-mode Donut PNG chart."""
+    if len(context.args) < 2:
+        _set_awaiting(context, "allocate")
         await update.effective_message.reply_text(
-            "Usage: <code>/buy INFY.NS 20 1520 2024-06-10</code>\n"
-            "(Date is optional and defaults to today IST.)",
+            _allocate_usage_text(),
             parse_mode=ParseMode.HTML,
+            reply_markup=_allocate_help_markup(),
         )
         return
 
-    raw_symbol = context.args[0].strip()
+    _set_awaiting(context, None)
+    await _execute_allocate(update.effective_message, context.args[0], context.args[1])
+
+
+async def _execute_buy(target_msg: Message, args: list[str]) -> None:
+    raw_symbol = args[0].strip()
     try:
-        qty = float(context.args[1].replace(",", ""))
-        buy_price = float(context.args[2].replace(",", ""))
+        qty = float(args[1].replace(",", ""))
+        buy_price = float(args[2].replace(",", ""))
         if qty <= 0 or buy_price <= 0:
             raise ValueError("Quantity and buy price must be greater than 0.")
 
-        if len(context.args) >= 4:
-            buy_date = date.fromisoformat(context.args[3].strip())
+        if len(args) >= 4:
+            buy_date = date.fromisoformat(args[3].strip())
         else:
             buy_date = datetime.now(ZoneInfo(config.settings.TIMEZONE)).date()
 
@@ -438,34 +713,83 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         cur = _esc(currency_symbol_for_ticker(resolved_sym))
         invested = qty * buy_price
-        await update.effective_message.reply_text(
+        await target_msg.reply_text(
             f"✅ <b>Trade Logged (#{holding.id})</b>\n"
             f"• <b>Symbol:</b> {_esc(holding.symbol)} ({_esc(holding.asset_type)})\n"
             f"• <b>Quantity:</b> {holding.quantity:g} @ {cur} {holding.buy_price:,.2f}\n"
             f"• <b>Invested:</b> {cur} {invested:,.2f}\n"
             f"• <b>Buy Date:</b> {holding.buy_date.isoformat()}",
             parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [
+                    [
+                        InlineKeyboardButton("💼 View Portfolio", callback_data="cmd:portfolio"),
+                        InlineKeyboardButton("➕ Log Another", callback_data="prompt:buy"),
+                    ]
+                ]
+            ),
         )
     except ValueError as exc:
-        await update.effective_message.reply_text(f"⚠️ Invalid input: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await target_msg.reply_text(
+            f"⚠️ Invalid input: {_esc(exc)}\n\nExample: <code>/buy INFY.NS 20 1520 2024-06-10</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
     except Exception as exc:
         logger.exception("/buy failed")
-        await update.effective_message.reply_text(f"❌ Could not save trade: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await target_msg.reply_text(
+            f"❌ Could not save trade: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
+
+
+def _buy_usage_text() -> str:
+    return (
+        "<b>➕ Log a Trade to Your Portfolio</b>\n\n"
+        "<b>Format:</b> <code>/buy &lt;symbol&gt; &lt;qty&gt; &lt;buy_price&gt; [YYYY-MM-DD]</code>\n"
+        "<i>(Date is optional and defaults to today IST.)</i>\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>/buy INFY.NS 20 1520 2024-06-10</code>\n"
+        "• <code>/buy TCS 5 4100</code>\n"
+        "• <code>/buy GOLDBEES.NS 100 60.50 2025-01-15</code>\n\n"
+        "<i>Reply directly with:</i> <code>TCS 10 4000</code> <i>(or tap /buy example above):</i>"
+    )
 
 
 @authorized_only
-async def portfolio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /portfolio: display all active holdings with live CMP, unrealized P&L, and holding days."""
+async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /buy <symbol> <qty> <buy_price> [YYYY-MM-DD]: log purchase to portfolio_holdings."""
+    if len(context.args) < 3:
+        _set_awaiting(context, "buy")
+        await update.effective_message.reply_text(
+            _buy_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
+        return
+
+    _set_awaiting(context, None)
+    await _execute_buy(update.effective_message, list(context.args))
+
+
+async def _execute_portfolio(target_msg: Message) -> None:
     try:
         holdings = await asyncio.to_thread(get_active_holdings)
         if not holdings:
-            await update.effective_message.reply_text(
-                "📭 Your portfolio is empty.\nLog your first trade with: <code>/buy INFY.NS 20 1520 2024-06-10</code>",
+            await target_msg.reply_text(
+                "📭 Your portfolio is empty right now.\n\n"
+                "<b>Log your first trade like this:</b>\n"
+                "• <code>/buy INFY.NS 20 1520 2024-06-10</code>\n"
+                "• <code>/buy TCS 5 4100</code>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(
+                    [[InlineKeyboardButton("➕ Log a Trade", callback_data="prompt:buy")]]
+                ),
             )
             return
 
-        status_msg = await update.effective_message.reply_text("💼 Fetching live market valuations...")
+        status_msg = await target_msg.reply_text("💼 Fetching live market valuations...")
         today_ist = datetime.now(ZoneInfo(config.settings.TIMEZONE)).date()
 
         unique_symbols = sorted({h.symbol for h in holdings})
@@ -515,16 +839,40 @@ async def portfolio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 f"Unrealized P&amp;L: <b>Rs {net_pnl:+,.2f} ({net_pct:+.2f}%)</b>"
             )
 
-        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        tax_buttons = [
+            [
+                InlineKeyboardButton("🔄 Refresh", callback_data="cmd:portfolio"),
+                InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
+            ]
+        ]
+        if unique_symbols:
+            first_sym = unique_symbols[0][:24]
+            tax_buttons.append(
+                [InlineKeyboardButton(f"🧾 Tax for {first_sym}", callback_data=f"run:tax:sym:{first_sym}")]
+            )
+
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(tax_buttons),
+        )
     except Exception as exc:
         logger.exception("/portfolio failed")
-        await update.effective_message.reply_text(f"❌ Portfolio lookup failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        await target_msg.reply_text(
+            f"❌ Portfolio lookup failed: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
 
 
 @authorized_only
-async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /tax <symbol> OR /tax <buy_price> <sell_price> <qty> <days> [equity|gold|fd]."""
-    args = context.args or []
+async def portfolio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /portfolio: display all active holdings with live CMP, unrealized P&L, and holding days."""
+    _set_awaiting(context, None)
+    await _execute_portfolio(update.effective_message)
+
+
+async def _execute_tax(target_msg: Message, args: list[str]) -> None:
     if len(args) == 1:
         raw_symbol = args[0].strip()
         try:
@@ -533,19 +881,22 @@ async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if not holdings and resolved_sym != raw_symbol.upper():
                 holdings = await asyncio.to_thread(get_active_holdings, resolved_sym)
             if not holdings:
-                await update.effective_message.reply_text(
-                    f"No active holdings found for <b>{_esc(raw_symbol.upper())}</b>.\n"
-                    f"Log one with <code>/buy {_esc(resolved_sym)} 10 1500</code> or use:\n"
-                    f"<code>/tax 1500 2100 50 400 equity</code>",
+                await target_msg.reply_text(
+                    f"No active holdings found for <b>{_esc(raw_symbol.upper())}</b>.\n\n"
+                    f"Log one with <code>/buy {_esc(resolved_sym)} 10 1500</code> or calculate directly:\n"
+                    f"• <code>/tax 1500 2100 50 400 equity</code>",
                     parse_mode=ParseMode.HTML,
+                    reply_markup=_tax_help_markup(),
                 )
                 return
 
             cmp_val, _, _ = await asyncio.to_thread(fetch_live_price, holdings[0].symbol)
             if cmp_val is None:
-                await update.effective_message.reply_text(
-                    f"❌ Live CMP unavailable for {_esc(holdings[0].symbol)}. Pass prices explicitly via <code>/tax buy sell qty days equity</code>.",
+                await target_msg.reply_text(
+                    f"❌ Live CMP unavailable for {_esc(holdings[0].symbol)}. Pass prices explicitly via "
+                    f"<code>/tax 1500 2100 50 400 equity</code>.",
                     parse_mode=ParseMode.HTML,
+                    reply_markup=_tax_help_markup(),
                 )
                 return
 
@@ -572,11 +923,21 @@ async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             for warn in summary["tds_warnings"]:
                 lines.append(f"\n⚠️ <b>{_esc(warn)}</b>")
 
-            await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+            await target_msg.reply_text(
+                "\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(
+                    [[InlineKeyboardButton("🧾 New Tax Calc", callback_data="prompt:tax")]]
+                ),
+            )
             return
         except Exception as exc:
             logger.exception("/tax symbol mode failed")
-            await update.effective_message.reply_text(f"❌ Tax calculation failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+            await target_msg.reply_text(
+                f"❌ Tax calculation failed: {_esc(exc)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tax_help_markup(),
+            )
             return
 
     if len(args) in (4, 5):
@@ -610,23 +971,237 @@ async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if res.tds_warning and res.tds_message:
                 lines.append(f"\n⚠️ <b>{_esc(res.tds_message)}</b>")
 
-            await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+            await target_msg.reply_text(
+                "\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(
+                    [[InlineKeyboardButton("🧾 Try Another", callback_data="prompt:tax")]]
+                ),
+            )
             return
         except ValueError as exc:
-            await update.effective_message.reply_text(f"⚠️ Invalid tax input: {_esc(exc)}", parse_mode=ParseMode.HTML)
+            await target_msg.reply_text(
+                f"⚠️ Invalid tax input: {_esc(exc)}\n\nExample: <code>/tax 1500 2100 50 400 equity</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tax_help_markup(),
+            )
             return
 
-    await update.effective_message.reply_text(
-        "Usage:\n"
-        "• <code>/tax INFY.NS</code>\n"
-        "• <code>/tax 1500 2100 50 400 equity</code>\n"
-        "Asset types: <code>equity</code>, <code>gold</code>, <code>fd</code>",
+    await target_msg.reply_text(
+        _tax_usage_text(),
         parse_mode=ParseMode.HTML,
+        reply_markup=_tax_help_markup(),
     )
 
 
+def _tax_usage_text() -> str:
+    return (
+        "<b>🧾 Post-Budget 2024 Indian Tax Calculator</b>\n\n"
+        "<b>Mode 1 — From Saved Portfolio:</b>\n"
+        "• <code>/tax INFY.NS</code>\n\n"
+        "<b>Mode 2 — Manual Calculation:</b>\n"
+        "<code>/tax &lt;buy&gt; &lt;sell&gt; &lt;qty&gt; &lt;days&gt; [equity|gold|fd]</code>\n"
+        "• Equity LTCG (&gt;365d): <code>/tax 1500 2100 500 400 equity</code>\n"
+        "• Equity STCG (&lt;=365d): <code>/tax 1500 2100 50 200 equity</code>\n"
+        "• Gold ETF: <code>/tax 60 85 200 180 gold</code>\n"
+        "• FD / RD + TDS: <code>/tax 100 115 4000 365 fd</code>\n\n"
+        "<i>Tap a sample calculation below or reply with parameters:</i>"
+    )
+
+
+@authorized_only
+async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /tax <symbol> OR /tax <buy_price> <sell_price> <qty> <days> [equity|gold|fd]."""
+    args = list(context.args or [])
+    if not args:
+        _set_awaiting(context, "tax")
+        await update.effective_message.reply_text(
+            _tax_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_tax_help_markup(),
+        )
+        return
+
+    _set_awaiting(context, None)
+    await _execute_tax(update.effective_message, args)
+
+
+@authorized_only
+async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle interactive inline keyboard callbacks."""
+    query = update.callback_query
+    if query is None:
+        return
+    await query.answer()
+
+    data = query.data or ""
+    target_msg = query.message
+    if target_msg is None:
+        return
+
+    if data == "menu:home":
+        _set_awaiting(context, None)
+        db_ok, _, db_err = await asyncio.to_thread(check_db_health)
+        holdings = await asyncio.to_thread(get_active_holdings) if db_ok else []
+        await target_msg.reply_text(
+            _build_start_text(len(holdings), db_ok, db_err),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_main_menu_keyboard(),
+        )
+        return
+
+    if data == "cmd:trends":
+        _set_awaiting(context, None)
+        await _execute_trends(target_msg)
+        return
+
+    if data == "cmd:ipo":
+        _set_awaiting(context, None)
+        await _execute_ipo(target_msg)
+        return
+
+    if data == "cmd:rates":
+        _set_awaiting(context, None)
+        await _execute_rates(target_msg)
+        return
+
+    if data == "cmd:portfolio":
+        _set_awaiting(context, None)
+        await _execute_portfolio(target_msg)
+        return
+
+    if data == "prompt:predict":
+        _set_awaiting(context, "predict")
+        await target_msg.reply_text(
+            _predict_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_predict_help_markup(),
+        )
+        return
+
+    if data == "prompt:screen":
+        _set_awaiting(context, "screen")
+        await target_msg.reply_text(
+            _screen_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_screen_help_markup(),
+        )
+        return
+
+    if data == "prompt:allocate":
+        _set_awaiting(context, "allocate")
+        await target_msg.reply_text(
+            _allocate_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_allocate_help_markup(),
+        )
+        return
+
+    if data == "prompt:buy":
+        _set_awaiting(context, "buy")
+        await target_msg.reply_text(
+            _buy_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
+        return
+
+    if data == "prompt:tax":
+        _set_awaiting(context, "tax")
+        await target_msg.reply_text(
+            _tax_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_tax_help_markup(),
+        )
+        return
+
+    if data.startswith("run:predict:"):
+        _set_awaiting(context, None)
+        ticker = data.split(":", 2)[2]
+        await _execute_predict(target_msg, ticker)
+        return
+
+    if data.startswith("run:screen:"):
+        _set_awaiting(context, None)
+        sector = data.split(":", 2)[2]
+        await _execute_screen(target_msg, sector)
+        return
+
+    if data.startswith("run:allocate:"):
+        _set_awaiting(context, None)
+        _, _, amt, risk = data.split(":", 3)
+        await _execute_allocate(target_msg, amt, risk)
+        return
+
+    if data.startswith("run:tax:sym:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 3)[3]
+        await _execute_tax(target_msg, [sym])
+        return
+
+    if data.startswith("run:tax:"):
+        _set_awaiting(context, None)
+        preset = data.split(":", 2)[2]
+        presets = {
+            "eq_ltcg": ["1500", "2100", "500", "400", "equity"],
+            "eq_stcg": ["1500", "2100", "50", "200", "equity"],
+            "gold_stcg": ["60", "85", "200", "180", "gold"],
+            "fd_tds": ["100", "115", "4000", "365", "fd"],
+        }
+        if preset in presets:
+            await _execute_tax(target_msg, presets[preset])
+        return
+
+
+@authorized_only
+async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle plain-text follow-up replies after tapping an interactive prompt button."""
+    text = (update.effective_message.text or "").strip() if update.effective_message else ""
+    if not text:
+        return
+
+    awaiting = _get_awaiting(context)
+    if not awaiting:
+        await update.effective_message.reply_text(
+            "Tap a button below or use any command (like <code>/predict TCS</code>):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_main_menu_keyboard(),
+        )
+        return
+
+    parts = text.split()
+    _set_awaiting(context, None)
+
+    if awaiting == "predict":
+        await _execute_predict(update.effective_message, parts[0])
+    elif awaiting == "screen":
+        await _execute_screen(update.effective_message, "_".join(parts))
+    elif awaiting == "allocate":
+        if len(parts) < 2:
+            _set_awaiting(context, "allocate")
+            await update.effective_message.reply_text(
+                "Please enter both amount &amp; risk, e.g. <code>100000 moderate</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_allocate_help_markup(),
+            )
+            return
+        await _execute_allocate(update.effective_message, parts[0], parts[1])
+    elif awaiting == "buy":
+        if len(parts) < 3:
+            _set_awaiting(context, "buy")
+            await update.effective_message.reply_text(
+                "Please enter <code>symbol qty price [YYYY-MM-DD]</code>, e.g. <code>INFY.NS 20 1520 2024-06-10</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(),
+            )
+            return
+        await _execute_buy(update.effective_message, parts)
+    elif awaiting == "tax":
+        await _execute_tax(update.effective_message, parts)
+
+
 def register_handlers(application: Application) -> None:
-    """Attach all CommandHandlers to the python-telegram-bot Application."""
+    """Attach all CommandHandlers, inline button CallbackQueryHandler, and guided text handler."""
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
     application.add_handler(CommandHandler("predict", predict_command))
@@ -638,3 +1213,5 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("buy", buy_command))
     application.add_handler(CommandHandler("portfolio", portfolio_command))
     application.add_handler(CommandHandler("tax", tax_command))
+    application.add_handler(CallbackQueryHandler(button_callback_handler))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guided_text_handler))

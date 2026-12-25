@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import FastAPI, Header, HTTPException, Request
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ParseMode
 from telegram.ext import Application
 
@@ -35,6 +35,19 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STOP_LOSS_PCT = -7.0
 DEFAULT_TARGET_PCT = 15.0
+
+BOT_COMMANDS = [
+    BotCommand("start", "Open interactive menu & command guide"),
+    BotCommand("predict", "Forecast & dark-mode chart (e.g. /predict TCS)"),
+    BotCommand("screen", "Top 3 sector stocks (e.g. /screen IT)"),
+    BotCommand("trends", "30D/90D momentum across global & Indian ETFs"),
+    BotCommand("ipo", "Active NSE Mainboard IPOs & QIB/OFS scoring"),
+    BotCommand("rates", "Live GOLDBEES/SILVERBEES, PSU FD & RD returns"),
+    BotCommand("allocate", "Asset split & donut chart (e.g. /allocate 100000 moderate)"),
+    BotCommand("buy", "Log holding (e.g. /buy INFY.NS 20 1520 2024-06-10)"),
+    BotCommand("portfolio", "View live holdings, P&L & holding days"),
+    BotCommand("tax", "Post-Budget 2024 STCG/LTCG & FD tax calculator"),
+]
 
 
 def build_morning_briefing_text() -> str:
@@ -154,6 +167,11 @@ async def lifespan(app: FastAPI):
         register_handlers(ptb_app)
         await ptb_app.initialize()
         await ptb_app.start()
+
+        try:
+            await ptb_app.bot.set_my_commands(BOT_COMMANDS)
+        except Exception as exc:
+            logger.warning("Failed to set Telegram bot commands menu: %s", exc)
 
         if settings.WEBHOOK_URL:
             webhook_endpoint = f"{settings.WEBHOOK_URL.rstrip('/')}/webhook"

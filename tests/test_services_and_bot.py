@@ -402,3 +402,53 @@ def test_webhook_secret_and_url_normalization():
 
     assert _normalize_webhook_url("arth-ai-wealth-bot.onrender.com/") == "https://arth-ai-wealth-bot.onrender.com"
     assert _normalize_webhook_url("", "https://fallback.onrender.com/") == "https://fallback.onrender.com"
+
+
+def test_interactive_menu_examples_and_callbacks(isolated_db, authorized_user, monkeypatch):
+    # /start hides "Database: Connected" banner and attaches interactive inline keyboard
+    update, _ = _make_update(authorized_user)
+    ctx = SimpleNamespace(args=[], user_data={})
+    asyncio.run(handlers.start_command(update, ctx))
+    start_text = update.effective_message.reply_text.call_args.args[0]
+    assert "Database:" not in start_text
+    assert "Connected (" not in start_text
+    assert "/predict TCS" in start_text
+    assert update.effective_message.reply_text.call_args.kwargs["reply_markup"] is not None
+
+    # /predict without args gives examples + sets awaiting="predict" + quick buttons
+    pred_help_update, _ = _make_update(authorized_user)
+    pred_ctx = SimpleNamespace(args=[], user_data={})
+    asyncio.run(handlers.predict_command(pred_help_update, pred_ctx))
+    assert "How to use:" in pred_help_update.effective_message.reply_text.call_args.args[0]
+    assert pred_ctx.user_data["awaiting"] == "predict"
+
+    # CallbackQueryHandler rejects unauthorized users
+    unauth_cb = SimpleNamespace(
+        effective_user=SimpleNamespace(id=111111),
+        effective_message=None,
+        callback_query=SimpleNamespace(answer=AsyncMock(), data="cmd:trends", message=None),
+    )
+    asyncio.run(handlers.button_callback_handler(unauth_cb, SimpleNamespace(user_data={})))
+    assert "Unauthorized" in unauth_cb.callback_query.answer.call_args.args[0]
+
+    # CallbackQueryHandler runs tax sample preset cleanly
+    cb_msg = SimpleNamespace(reply_text=AsyncMock(), reply_photo=AsyncMock())
+    auth_cb = SimpleNamespace(
+        effective_user=SimpleNamespace(id=authorized_user),
+        effective_message=cb_msg,
+        callback_query=SimpleNamespace(answer=AsyncMock(), data="run:tax:eq_ltcg", message=cb_msg),
+    )
+    asyncio.run(handlers.button_callback_handler(auth_cb, SimpleNamespace(user_data={})))
+    auth_cb.callback_query.answer.assert_awaited_once()
+    assert "Indian Liquidation Tax Calculator" in cb_msg.reply_text.call_args.args[0]
+
+    # Guided text reply after prompt:allocate runs allocation directly
+    monkeypatch.setattr(handlers, "_execute_allocate", AsyncMock())
+    guided_update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=authorized_user),
+        effective_message=SimpleNamespace(text="200000 high", reply_text=AsyncMock()),
+    )
+    guided_ctx = SimpleNamespace(user_data={"awaiting": "allocate"})
+    asyncio.run(handlers.guided_text_handler(guided_update, guided_ctx))
+    handlers._execute_allocate.assert_awaited_once()
+    assert "awaiting" not in guided_ctx.user_data
