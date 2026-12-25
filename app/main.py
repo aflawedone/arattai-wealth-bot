@@ -228,13 +228,13 @@ app = FastAPI(
 )
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root() -> dict[str, str]:
-    """Basic root endpoint."""
+    """Basic root endpoint (supports GET & HEAD for uptime monitors)."""
     return {"service": "Arth-AI Wealth & Stock Bot", "status": "running"}
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health(db: bool = False) -> dict[str, Any]:
     """UptimeRobot keep-alive and Render healthcheck endpoint (throttles Neon DB probes to preserve free CU-hrs)."""
     now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))

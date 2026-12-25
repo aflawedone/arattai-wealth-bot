@@ -374,6 +374,7 @@ def test_fastapi_health_root_and_webhook_guard(isolated_db):
         r_root = client.get("/")
         assert r_root.status_code == 200
         assert r_root.json()["status"] == "running"
+        assert client.head("/").status_code == 200
 
         r_health = client.get("/health")
         assert r_health.status_code == 200
@@ -381,6 +382,7 @@ def test_fastapi_health_root_and_webhook_guard(isolated_db):
         assert body["status"] == "ok"
         assert body["database"] == "connected"
         assert body["scheduler_running"] is True
+        assert client.head("/health").status_code == 200
 
         # Without TELEGRAM_BOT_TOKEN configured, /webhook cleanly returns 503
         r_hook = client.post("/webhook", json={"update_id": 1})
