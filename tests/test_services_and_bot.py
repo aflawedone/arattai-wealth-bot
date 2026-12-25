@@ -454,3 +454,60 @@ def test_interactive_menu_examples_and_callbacks(isolated_db, authorized_user, m
     asyncio.run(handlers.guided_text_handler(guided_update, guided_ctx))
     handlers._execute_allocate.assert_awaited_once()
     assert "awaiting" not in guided_ctx.user_data
+
+
+def test_company_search_and_past_day_vs_today_comparison(isolated_db, authorized_user, monkeypatch):
+    from app.services import market_data
+
+    # 1. Ranking & deduplication prefers .NS over duplicate .BO and filters non-equities
+    raw_quotes = [
+        {"symbol": "TCS.BO", "shortname": "TCS BSE", "quoteType": "EQUITY", "exchange": "BSE", "score": 25000},
+        {"symbol": "TCS.NS", "shortname": "TCS NSE", "quoteType": "EQUITY", "exchange": "NSI", "score": 20000},
+        {"symbol": "TCS-OPT", "shortname": "Noise", "quoteType": "OPTION", "exchange": "OPR", "score": 30000},
+        {"symbol": "TATASTEEL.NS", "shortname": "Tata Steel", "quoteType": "EQUITY", "exchange": "NSI", "score": 19000},
+    ]
+    ranked = market_data._normalize_search_quotes(raw_quotes, limit=5)
+    assert [r["symbol"] for r in ranked] == ["TCS.NS", "TATASTEEL.NS"]
+
+    # 2. Past Day vs Today rise/fall comparison (Bullish Reversal: fell past day, rose today)
+    dates = pd.bdate_range(end=datetime(2026, 12, 24), periods=7)
+    df = pd.DataFrame(
+        {
+            "Open": [100.0, 102.0, 104.0, 105.0, 103.0, 100.0, 102.0],
+            "High": [103.0, 104.0, 106.0, 106.0, 104.0, 101.0, 110.0],
+            "Low": [99.0, 101.0, 103.0, 102.0, 99.0, 98.0, 101.0],
+            "Close": [101.0, 103.0, 105.0, 103.0, 100.0, 99.0, 108.0],
+            "Volume": [1000.0] * 7,
+        },
+        index=dates,
+    )
+    monkeypatch.setattr(market_data, "fetch_stock_history", lambda sym, period="1mo": (df, "mock"))
+    comp = market_data.fetch_company_quote_comparison("TCS.NS", display_name="Tata Consultancy Services")
+    assert comp["status"] == "Growth"
+    assert comp["points_change"] == 9.0     # 108.0 - 99.0
+    assert comp["prev_points_change"] == -1.0  # 99.0 - 100.0
+    assert "Bullish Reversal" in comp["comparison_summary"]
+
+    # 3. /search handler with query and direct plain-text company search
+    monkeypatch.setattr(
+        handlers,
+        "search_and_compare_companies",
+        lambda q, limit=4: {
+            "query": q,
+            "primary": comp,
+            "matches": [comp],
+            "search_source": "live",
+        },
+    )
+    search_update, search_status = _make_update(authorized_user)
+    asyncio.run(handlers.search_command(search_update, SimpleNamespace(args=["Tata"], user_data={})))
+    search_text = search_status.edit_text.call_args.args[0]
+    assert "Growth: +9.00 pts" in search_text
+    assert "Past Day" in search_text and "Today" in search_text
+    assert "Bullish Reversal" in search_text
+
+    # Plain text without prior command triggers company search directly
+    plain_update, plain_status = _make_update(authorized_user)
+    plain_update.effective_message.text = "Tata"
+    asyncio.run(handlers.guided_text_handler(plain_update, SimpleNamespace(user_data={})))
+    assert "Growth: +9.00 pts" in plain_status.edit_text.call_args.args[0]

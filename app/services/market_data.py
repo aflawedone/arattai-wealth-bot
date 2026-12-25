@@ -501,3 +501,271 @@ def calculate_rd_maturity(
         "maturity_amount": round(maturity, 2),
         "interest_earned": round(interest_earned, 2),
     }
+
+
+POPULAR_COMPANY_FALLBACK: list[dict[str, str]] = [
+    {"symbol": "TCS.NS", "name": "Tata Consultancy Services Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "TATASTEEL.NS", "name": "Tata Steel Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "TMPV.NS", "name": "Tata Motors Passenger Vehicles Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "TATAPOWER.NS", "name": "Tata Power Company Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "TITAN.NS", "name": "Titan Company Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "RELIANCE.NS", "name": "Reliance Industries Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "INFY.NS", "name": "Infosys Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "HDFCBANK.NS", "name": "HDFC Bank Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "ICICIBANK.NS", "name": "ICICI Bank Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "SBIN.NS", "name": "State Bank of India", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "ITC.NS", "name": "ITC Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "WIPRO.NS", "name": "Wipro Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "BHARTIARTL.NS", "name": "Bharti Airtel Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "SUNPHARMA.NS", "name": "Sun Pharmaceutical Industries Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "MARUTI.NS", "name": "Maruti Suzuki India Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "LT.NS", "name": "Larsen & Toubro Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "ETERNAL.NS", "name": "Eternal Limited (Zomato)", "exchange": "NSE", "quote_type": "EQUITY"},
+    {"symbol": "NVDA", "name": "NVIDIA Corporation", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "AAPL", "name": "Apple Inc.", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "MSFT", "name": "Microsoft Corporation", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "GOOGL", "name": "Alphabet Inc.", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "AMZN", "name": "Amazon.com, Inc.", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "TSLA", "name": "Tesla, Inc.", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "META", "name": "Meta Platforms, Inc.", "exchange": "NASDAQ", "quote_type": "EQUITY"},
+    {"symbol": "GOLDBEES.NS", "name": "Nippon India ETF Gold BeES", "exchange": "NSE", "quote_type": "ETF"},
+    {"symbol": "SILVERBEES.NS", "name": "Nippon India Silver ETF", "exchange": "NSE", "quote_type": "ETF"},
+]
+
+
+def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -> list[dict[str, Any]]:
+    """Filter, rank (NSE first, then US, then BSE), and deduplicate .BO/.NS duplicates."""
+    allowed_types = {"EQUITY", "ETF", "INDEX"}
+    filtered: list[dict[str, Any]] = []
+    nse_bases: set[str] = set()
+
+    for q in raw_quotes:
+        if not isinstance(q, dict):
+            continue
+        qtype = str(q.get("quoteType") or "").upper()
+        sym = str(q.get("symbol") or "").strip().upper()
+        if not sym or qtype not in allowed_types:
+            continue
+        if sym.endswith(".NS"):
+            nse_bases.add(sym[:-3])
+        filtered.append(q)
+
+    def _priority(item: dict[str, Any]) -> tuple[int, float]:
+        sym = str(item.get("symbol") or "").upper()
+        exch = str(item.get("exchange") or "").upper()
+        score = float(item.get("score") or 0.0)
+        if sym.endswith(".NS"):
+            return (0, -score)
+        if exch in {"NMS", "NYQ", "NGM", "PCX", "ASE"} or ("." not in sym and not sym.startswith("^")):
+            return (1, -score)
+        if sym.endswith(".BO"):
+            return (2, -score)
+        return (3, -score)
+
+    filtered.sort(key=_priority)
+
+    results: list[dict[str, Any]] = []
+    seen_syms: set[str] = set()
+    for item in filtered:
+        sym = str(item.get("symbol") or "").strip().upper()
+        if sym in seen_syms:
+            continue
+        if sym.endswith(".BO") and sym[:-3] in nse_bases:
+            continue
+        seen_syms.add(sym)
+        name = str(item.get("longname") or item.get("shortname") or sym).strip()
+        exch = str(item.get("exchDisp") or item.get("exchange") or "").strip()
+        results.append(
+            {
+                "symbol": sym,
+                "name": name,
+                "exchange": exch,
+                "quote_type": str(item.get("quoteType") or "EQUITY").upper(),
+            }
+        )
+        if len(results) >= limit:
+            break
+    return results
+
+
+def search_companies(query: str, limit: int = 5) -> tuple[list[dict[str, Any]], str]:
+    """Search Indian & global companies by name or symbol via Yahoo Finance Search with DB cache & fallback."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        raise ValueError("Search query cannot be empty.")
+
+    def _fetch() -> list[dict[str, Any]]:
+        resp = requests.get(
+            "https://query2.finance.yahoo.com/v1/finance/search",
+            params={
+                "q": cleaned,
+                "quotesCount": max(10, limit * 3),
+                "newsCount": 0,
+                "enableFuzzyQuery": True,
+            },
+            headers=REQUEST_HEADERS,
+            timeout=6,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_quotes = payload.get("quotes") if isinstance(payload, dict) else []
+        parsed = _normalize_search_quotes(raw_quotes or [], limit=limit)
+        if not parsed:
+            raise ValueError(f"No matches returned for '{cleaned}'.")
+        return parsed
+
+    def _fallback() -> list[dict[str, Any]]:
+        needle = cleaned.lower()
+        hits = [
+            dict(item)
+            for item in POPULAR_COMPANY_FALLBACK
+            if needle in item["name"].lower() or needle in item["symbol"].lower()
+        ]
+        if hits:
+            return hits[:limit]
+        # Last-resort single-ticker resolution
+        sym = resolve_ticker(cleaned) if " " not in cleaned else f"{cleaned.upper()}.NS"
+        return [{"symbol": sym, "name": sym, "exchange": "NSE", "quote_type": "EQUITY"}]
+
+    return cached_fetch(
+        cache_key=f"search:{cleaned.lower()}:{limit}",
+        ttl_seconds=3600,
+        fetcher=_fetch,
+        fallback=_fallback,
+    )
+
+
+def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = None) -> dict[str, Any]:
+    """
+    Compute exact growth/loss points and past-day vs today fall/rise comparison for a symbol.
+    """
+    norm_sym = symbol.strip().upper()
+    df, src = fetch_stock_history(norm_sym, period="1mo")
+    if df.empty:
+        raise ValueError(f"No market price history available for '{norm_sym}'.")
+
+    today_row = df.iloc[-1]
+    today_date = df.index[-1].strftime("%Y-%m-%d")
+    today_open = round(float(today_row.get("Open", today_row["Close"])), 2)
+    today_high = round(float(today_row.get("High", today_row["Close"])), 2)
+    today_low = round(float(today_row.get("Low", today_row["Close"])), 2)
+    today_close = round(float(today_row["Close"]), 2)
+
+    if len(df) >= 2:
+        prev_row = df.iloc[-2]
+        prev_date = df.index[-2].strftime("%Y-%m-%d")
+        prev_open = round(float(prev_row.get("Open", prev_row["Close"])), 2)
+        prev_high = round(float(prev_row.get("High", prev_row["Close"])), 2)
+        prev_low = round(float(prev_row.get("Low", prev_row["Close"])), 2)
+        prev_close = round(float(prev_row["Close"]), 2)
+    else:
+        prev_date = today_date
+        prev_open = today_open
+        prev_high = today_high
+        prev_low = today_low
+        prev_close = today_open
+
+    points_change = round(today_close - prev_close, 2)
+    pct_change = round((points_change / prev_close) * 100.0, 2) if prev_close else 0.0
+    gap_points = round(today_open - prev_close, 2)
+    gap_pct = round((gap_points / prev_close) * 100.0, 2) if prev_close else 0.0
+    intraday_points = round(today_close - today_open, 2)
+    intraday_pct = round((intraday_points / today_open) * 100.0, 2) if today_open else 0.0
+
+    prev_points_change: Optional[float] = None
+    prev_pct_change: Optional[float] = None
+    if len(df) >= 3:
+        prev2_close = float(df.iloc[-3]["Close"])
+        prev_points_change = round(prev_close - prev2_close, 2)
+        prev_pct_change = round((prev_points_change / prev2_close) * 100.0, 2) if prev2_close else 0.0
+
+    if prev_points_change is not None:
+        if prev_points_change > 0 and points_change > 0:
+            comparison_summary = "🚀 Continued Rise (Up both past day & today)"
+        elif prev_points_change < 0 and points_change > 0:
+            comparison_summary = "📈 Bullish Reversal (Fell past day, rose today)"
+        elif prev_points_change > 0 and points_change < 0:
+            comparison_summary = "📉 Pullback / Fall (Rose past day, fell today)"
+        elif prev_points_change < 0 and points_change < 0:
+            comparison_summary = "🔻 Continued Fall (Down both past day & today)"
+        else:
+            comparison_summary = "⚪ Flat / Consolidating"
+    else:
+        comparison_summary = (
+            "📈 Gaining Today" if points_change > 0 else ("📉 Falling Today" if points_change < 0 else "⚪ Flat Today")
+        )
+
+    week_points_change: Optional[float] = None
+    week_pct_change: Optional[float] = None
+    if len(df) >= 6:
+        base_5d = float(df.iloc[-6]["Close"])
+        week_points_change = round(today_close - base_5d, 2)
+        week_pct_change = round((week_points_change / base_5d) * 100.0, 2) if base_5d else 0.0
+
+    if points_change > 0:
+        status = "Growth"
+    elif points_change < 0:
+        status = "Loss"
+    else:
+        status = "Flat"
+
+    name = display_name
+    if not name:
+        try:
+            fund, _ = fetch_stock_fundamentals(norm_sym)
+            name = fund.get("name") or norm_sym
+        except Exception:
+            name = norm_sym
+
+    return {
+        "symbol": norm_sym,
+        "name": name,
+        "currency": currency_symbol_for_ticker(norm_sym),
+        "status": status,
+        "today_date": today_date,
+        "today_open": today_open,
+        "today_high": today_high,
+        "today_low": today_low,
+        "today_close": today_close,
+        "prev_date": prev_date,
+        "prev_open": prev_open,
+        "prev_high": prev_high,
+        "prev_low": prev_low,
+        "prev_close": prev_close,
+        "points_change": points_change,
+        "pct_change": pct_change,
+        "gap_points": gap_points,
+        "gap_pct": gap_pct,
+        "intraday_points": intraday_points,
+        "intraday_pct": intraday_pct,
+        "prev_points_change": prev_points_change,
+        "prev_pct_change": prev_pct_change,
+        "week_points_change": week_points_change,
+        "week_pct_change": week_pct_change,
+        "comparison_summary": comparison_summary,
+        "cache_source": src,
+    }
+
+
+def search_and_compare_companies(query: str, limit: int = 4) -> dict[str, Any]:
+    """Search companies matching `query` and fetch growth/loss & past-day vs today comparisons."""
+    candidates, search_src = search_companies(query, limit=limit)
+    comparisons: list[dict[str, Any]] = []
+    for item in candidates:
+        try:
+            comp = fetch_company_quote_comparison(item["symbol"], display_name=item.get("name"))
+            comp["exchange"] = item.get("exchange", "")
+            comparisons.append(comp)
+        except Exception as exc:
+            logger.debug("Skipping quote comparison for %s: %s", item.get("symbol"), exc)
+
+    if not comparisons:
+        raise ValueError(f"Could not load market prices for '{query}'.")
+
+    return {
+        "query": query.strip(),
+        "primary": comparisons[0],
+        "matches": comparisons,
+        "search_source": search_src,
+    }
+

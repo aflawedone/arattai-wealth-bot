@@ -8,7 +8,8 @@ Arth-AI is a modular, production-ready Telegram bot built with **FastAPI**, **py
 
 | Command | Example | Description |
 |---|---|---|
-| `/start` | `/start` | Displays command menu and verifies active 24/7 database connection. |
+| `/start` | `/start` | Displays interactive button menu and command examples. |
+| `/search <company>` | `/search Tata`, `/search NVDA` | Searches companies by name/ticker, shows growth/loss points, and compares Past Day vs Today rise/fall. |
 | `/predict <ticker>` | `/predict TCS.NS`, `/predict NVDA` | Auto-detects `.NS` for Indian tickers; computes RSI(14), MACD, 20/50-DMA, Ridge 15D forecast, support/resistance, P/E, ROE, and sends a dark-mode PNG chart. |
 | `/screen <sector>` | `/screen IT`, `/screen US_TECH` | Screens sector leaders for `ROE > 15%`, `Debt/Equity < 1.0`, and positive EPS growth; ranks top 3 picks. |
 | `/trends` | `/trends` | Compares 30D & 90D momentum across `SOXX`, `XLK`, `ICLN`, `^CNXIT`, `^CNXPHARMA`, `^CNXAUTO`, `^NSEBANK`. |

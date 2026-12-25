@@ -31,10 +31,12 @@ from app.services.ipo_service import fetch_active_ipos
 from app.services.market_data import (
     calculate_rd_maturity,
     currency_symbol_for_ticker,
+    fetch_company_quote_comparison,
     fetch_gold_silver_rates,
     fetch_live_price,
     fetch_psu_fd_rates,
     resolve_ticker,
+    search_and_compare_companies,
 )
 from app.services.quant_engine import (
     SECTOR_UNIVERSES,
@@ -79,22 +81,23 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("🔎 Search Company", callback_data="prompt:search"),
                 InlineKeyboardButton("🔮 Predict Stock", callback_data="prompt:predict"),
+            ],
+            [
                 InlineKeyboardButton("🔍 Screen Sector", callback_data="prompt:screen"),
-            ],
-            [
                 InlineKeyboardButton("📈 Macro Trends", callback_data="cmd:trends"),
+            ],
+            [
                 InlineKeyboardButton("🏦 Active IPOs", callback_data="cmd:ipo"),
-            ],
-            [
                 InlineKeyboardButton("🪙 Gold / FD / RD", callback_data="cmd:rates"),
-                InlineKeyboardButton("🥧 Capital Split", callback_data="prompt:allocate"),
             ],
             [
-                InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
+                InlineKeyboardButton("🥧 Capital Split", callback_data="prompt:allocate"),
                 InlineKeyboardButton("💼 My Portfolio", callback_data="cmd:portfolio"),
             ],
             [
+                InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
                 InlineKeyboardButton("🧾 Tax Calculator", callback_data="prompt:tax"),
             ],
         ]
@@ -105,6 +108,23 @@ def _back_to_menu_keyboard(extra_rows: Optional[list[list[InlineKeyboardButton]]
     rows = list(extra_rows or [])
     rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
+
+
+def _search_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("Tata", callback_data="run:search:Tata"),
+                InlineKeyboardButton("Reliance", callback_data="run:search:Reliance"),
+                InlineKeyboardButton("Infosys", callback_data="run:search:Infosys"),
+            ],
+            [
+                InlineKeyboardButton("HDFC", callback_data="run:search:HDFC"),
+                InlineKeyboardButton("Nvidia", callback_data="run:search:Nvidia"),
+                InlineKeyboardButton("Apple", callback_data="run:search:Apple"),
+            ],
+        ]
+    )
 
 
 def _predict_help_markup() -> InlineKeyboardMarkup:
@@ -214,6 +234,8 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str]) -
             "",
             "👇 <b>Tap a button below</b> or copy/tap any example:",
             "",
+            "• <b>Search Company &amp; Day Compare</b> → /search",
+            "   Ex: <code>/search Tata</code> or <code>/search Reliance</code>",
             "• <b>Stock Forecast &amp; Chart</b> → /predict",
             "   Ex: <code>/predict TCS</code> or <code>/predict NVDA</code>",
             "• <b>Fundamental Screener</b> → /screen",
@@ -1026,6 +1048,140 @@ async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await _execute_tax(update.effective_message, args)
 
 
+def _search_usage_text() -> str:
+    return (
+        "<b>🔎 Company Search &amp; Past Day vs Today Comparison</b>\n\n"
+        "<b>How to use:</b>\n"
+        "• By company name: <code>/search Tata</code> or <code>/search Reliance</code>\n"
+        "• By ticker: <code>/search INFY.NS</code> or <code>/search NVDA</code>\n\n"
+        "<i>Shows exact points in Growth/Loss and Today vs Past Day rise/fall comparison.\n"
+        "Tap a popular company below or reply directly with any company name:</i>"
+    )
+
+
+def _format_company_comparison_message(
+    comp: dict[str, Any],
+    other_matches: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    cur = _esc(comp.get("currency", "Rs"))
+    pts = comp["points_change"]
+    pct = comp["pct_change"]
+    status_icon = "🟢" if pts > 0 else ("🔴" if pts < 0 else "⚪")
+    status_label = "Growth" if pts > 0 else ("Loss" if pts < 0 else "Flat")
+
+    lines = [
+        f"<b>{_esc(comp['name'])} ({_esc(comp['symbol'])})</b>",
+        f"{status_icon} <b>{status_label}: {pts:+,.2f} pts ({pct:+.2f}%)</b> vs Past Day Close\n",
+        f"<b>Today ({_esc(comp['today_date'])}):</b>",
+        f"• Price (CMP): <b>{cur} {comp['today_close']:,.2f}</b>  |  Open: {cur} {comp['today_open']:,.2f}",
+        f"• Day Range: {cur} {comp['today_low']:,.2f} – {cur} {comp['today_high']:,.2f}",
+        f"• Gap Open: {comp['gap_points']:+,.2f} pts ({comp['gap_pct']:+.2f}%)  |  Intraday: {comp['intraday_points']:+,.2f} pts ({comp['intraday_pct']:+.2f}%)\n",
+        f"<b>Past Day ({_esc(comp['prev_date'])}):</b>",
+        f"• Prev Close: {cur} {comp['prev_close']:,.2f}  |  Open: {cur} {comp['prev_open']:,.2f}",
+        f"• Prev Range: {cur} {comp['prev_low']:,.2f} – {cur} {comp['prev_high']:,.2f}",
+    ]
+    if comp.get("prev_points_change") is not None:
+        p_pts = comp["prev_points_change"]
+        p_pct = comp["prev_pct_change"]
+        p_icon = "🟢" if p_pts > 0 else ("🔴" if p_pts < 0 else "⚪")
+        lines.append(f"• Past Day Move: {p_icon} {p_pts:+,.2f} pts ({p_pct:+.2f}%)")
+
+    if comp.get("week_points_change") is not None:
+        w_pts = comp["week_points_change"]
+        w_pct = comp["week_pct_change"]
+        lines.append(f"• 5-Day Move: {w_pts:+,.2f} pts ({w_pct:+.2f}%)")
+
+    lines.append(f"\n<b>Past Day vs Today:</b> {_esc(comp['comparison_summary'])}")
+
+    extra_buttons: list[list[InlineKeyboardButton]] = []
+    if other_matches:
+        lines.append("\n<b>Other Matching Companies (tap below to compare):</b>")
+        match_row: list[InlineKeyboardButton] = []
+        for m in other_matches[:3]:
+            m_cur = _esc(m.get("currency", "Rs"))
+            m_pts = m["points_change"]
+            m_pct = m["pct_change"]
+            m_icon = "🟢" if m_pts > 0 else ("🔴" if m_pts < 0 else "⚪")
+            lines.append(
+                f"• {m_icon} <b>{_esc(m['symbol'])}</b> ({_esc(m['name'][:24])}): "
+                f"{m_cur} {m['today_close']:,.2f} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)"
+            )
+            match_row.append(
+                InlineKeyboardButton(
+                    f"{m['symbol'][:16]} ({m_pts:+.1f})",
+                    callback_data=f"view:search:{m['symbol'][:24]}",
+                )
+            )
+        if match_row:
+            extra_buttons.append(match_row)
+
+    safe_sym = comp["symbol"][:24]
+    extra_buttons.append(
+        [
+            InlineKeyboardButton(f"🔮 Forecast {safe_sym[:14]}", callback_data=f"run:predict:{safe_sym}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"view:search:{safe_sym}"),
+        ]
+    )
+    extra_buttons.append([InlineKeyboardButton("🔎 Search Another", callback_data="prompt:search")])
+
+    return "\n".join(lines), _back_to_menu_keyboard(extra_buttons)
+
+
+async def _execute_search(target_msg: Message, query: str) -> None:
+    status_msg = await target_msg.reply_text(
+        f"🔎 Searching companies matching <b>{_esc(query)}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        data = await asyncio.to_thread(search_and_compare_companies, query, 4)
+        primary = data["primary"]
+        others = data["matches"][1:]
+        text, markup = _format_company_comparison_message(primary, others)
+        await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except Exception as exc:
+        logger.exception("/search failed for %s", query)
+        await status_msg.edit_text(
+            f"❌ Could not find quotes for <b>{_esc(query)}</b>: {_esc(exc)}\n\n"
+            "Try e.g. <code>/search Tata</code>, <code>/search Reliance</code>, or <code>/search NVDA</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_search_help_markup(),
+        )
+
+
+async def _execute_view_symbol(target_msg: Message, symbol: str) -> None:
+    status_msg = await target_msg.reply_text(
+        f"📊 Loading Past Day vs Today comparison for <b>{_esc(symbol.upper())}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        comp = await asyncio.to_thread(fetch_company_quote_comparison, symbol)
+        text, markup = _format_company_comparison_message(comp, None)
+        await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except Exception as exc:
+        logger.exception("view:search failed for %s", symbol)
+        await status_msg.edit_text(
+            f"❌ Could not fetch data for <b>{_esc(symbol.upper())}</b>: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_search_help_markup(),
+        )
+
+
+@authorized_only
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /search <company_or_ticker>: find companies and show points growth/loss & past day vs today."""
+    if not context.args:
+        _set_awaiting(context, "search")
+        await update.effective_message.reply_text(
+            _search_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_search_help_markup(),
+        )
+        return
+
+    _set_awaiting(context, None)
+    await _execute_search(update.effective_message, " ".join(context.args))
+
+
 @authorized_only
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle interactive inline keyboard callbacks."""
@@ -1068,6 +1224,15 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if data == "cmd:portfolio":
         _set_awaiting(context, None)
         await _execute_portfolio(target_msg)
+        return
+
+    if data == "prompt:search":
+        _set_awaiting(context, "search")
+        await target_msg.reply_text(
+            _search_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_search_help_markup(),
+        )
         return
 
     if data == "prompt:predict":
@@ -1115,6 +1280,18 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         )
         return
 
+    if data.startswith("run:search:"):
+        _set_awaiting(context, None)
+        q_str = data.split(":", 2)[2]
+        await _execute_search(target_msg, q_str)
+        return
+
+    if data.startswith("view:search:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_view_symbol(target_msg, sym)
+        return
+
     if data.startswith("run:predict:"):
         _set_awaiting(context, None)
         ticker = data.split(":", 2)[2]
@@ -1155,24 +1332,25 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
 @authorized_only
 async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle plain-text follow-up replies after tapping an interactive prompt button."""
+    """Handle plain-text follow-up replies or direct company name searches."""
     text = (update.effective_message.text or "").strip() if update.effective_message else ""
     if not text:
         return
 
     awaiting = _get_awaiting(context)
     if not awaiting:
-        await update.effective_message.reply_text(
-            "Tap a button below or use any command (like <code>/predict TCS</code>):",
-            parse_mode=ParseMode.HTML,
-            reply_markup=_main_menu_keyboard(),
-        )
+        if text.lower() in {"hi", "hello", "hey", "menu", "help", "start"}:
+            await start_command(update, context)
+            return
+        await _execute_search(update.effective_message, text)
         return
 
     parts = text.split()
     _set_awaiting(context, None)
 
-    if awaiting == "predict":
+    if awaiting == "search":
+        await _execute_search(update.effective_message, text)
+    elif awaiting == "predict":
         await _execute_predict(update.effective_message, parts[0])
     elif awaiting == "screen":
         await _execute_screen(update.effective_message, "_".join(parts))
@@ -1204,6 +1382,8 @@ def register_handlers(application: Application) -> None:
     """Attach all CommandHandlers, inline button CallbackQueryHandler, and guided text handler."""
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
+    application.add_handler(CommandHandler("search", search_command))
+    application.add_handler(CommandHandler("find", search_command))
     application.add_handler(CommandHandler("predict", predict_command))
     application.add_handler(CommandHandler("screen", screen_command))
     application.add_handler(CommandHandler("trends", trends_command))
