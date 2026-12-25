@@ -18,7 +18,7 @@ from telegram.constants import ParseMode
 from telegram.ext import Application
 
 from app.config import settings
-from app.database import check_db_health, get_active_holdings, init_db
+from app.database import check_db_health, get_active_holdings, get_all_authorized_users, init_db
 from app.handlers import register_handlers
 from app.services.market_data import (
     currency_symbol_for_ticker,
@@ -48,10 +48,11 @@ BOT_COMMANDS = [
     BotCommand("buy", "Log holding (e.g. /buy INFY.NS 20 1520 2024-06-10)"),
     BotCommand("portfolio", "View live holdings, P&L & holding days"),
     BotCommand("tax", "Post-Budget 2024 STCG/LTCG & FD tax calculator"),
+    BotCommand("users", "Manage authorized family users (owner only)"),
 ]
 
 
-def build_morning_briefing_text() -> str:
+def build_morning_briefing_text(telegram_user_id: Optional[int] = None) -> str:
     """Compile daily 09:00 AM IST global cues, Gold/Silver rates, and portfolio stop-loss/target alerts."""
     now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
     lines = [
@@ -92,7 +93,7 @@ def build_morning_briefing_text() -> str:
     except Exception:
         pass
 
-    holdings = get_active_holdings()
+    holdings = get_active_holdings(telegram_user_id=telegram_user_id)
     alerts: list[str] = []
     if holdings:
         seen_prices: dict[str, Optional[float]] = {}
@@ -138,21 +139,28 @@ def build_morning_briefing_text() -> str:
 
 
 async def send_daily_morning_briefing(ptb_app: Optional[Application]) -> None:
-    """Scheduled APScheduler job sending the 09:00 AM IST briefing to ALLOWED_TELEGRAM_USER_ID."""
-    if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN or settings.ALLOWED_TELEGRAM_USER_ID is None:
-        logger.info("Skipping scheduled morning briefing: Telegram bot or ALLOWED_TELEGRAM_USER_ID not configured.")
+    """Scheduled APScheduler job sending the 09:00 AM IST briefing to all authorized users."""
+    if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN:
+        logger.info("Skipping scheduled morning briefing: Telegram bot not configured.")
         return
 
-    try:
-        text = await asyncio.to_thread(build_morning_briefing_text)
-        await ptb_app.bot.send_message(
-            chat_id=settings.ALLOWED_TELEGRAM_USER_ID,
-            text=text,
-            parse_mode=ParseMode.HTML,
-        )
-        logger.info("Daily 09:00 IST morning briefing sent successfully.")
-    except Exception as exc:
-        logger.error("Failed to send morning briefing: %s", exc)
+    recipients = await asyncio.to_thread(get_all_authorized_users)
+    if not recipients:
+        logger.info("Skipping scheduled morning briefing: no authorized recipients configured.")
+        return
+
+    for user in recipients:
+        uid = user["user_id"]
+        try:
+            text = await asyncio.to_thread(build_morning_briefing_text, uid)
+            await ptb_app.bot.send_message(
+                chat_id=uid,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+            logger.info("Daily 09:00 IST morning briefing sent to user_id=%s.", uid)
+        except Exception as exc:
+            logger.error("Failed to send morning briefing to user_id=%s: %s", uid, exc)
 
 
 @asynccontextmanager

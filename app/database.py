@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Generator, Optional
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     Date,
     DateTime,
@@ -17,12 +18,14 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    inspect,
+    or_,
     text,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
-from app.config import settings
+from app import config
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,7 @@ class PortfolioHolding(Base):
     __tablename__ = "portfolio_holdings"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    telegram_user_id = Column(BigInteger, nullable=True, index=True)
     symbol = Column(String(32), nullable=False, index=True)
     asset_type = Column(String(32), nullable=False, default="equity")
     buy_price = Column(Float, nullable=False)
@@ -53,6 +57,7 @@ class PortfolioHolding(Base):
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
+            "telegram_user_id": self.telegram_user_id,
             "symbol": self.symbol,
             "asset_type": self.asset_type,
             "buy_price": self.buy_price,
@@ -62,6 +67,16 @@ class PortfolioHolding(Base):
             "stop_loss": self.stop_loss,
             "target_price": self.target_price,
         }
+
+
+class AuthorizedUser(Base):
+    """Family/authorized Telegram user IDs allowed to interact with the bot."""
+
+    __tablename__ = "authorized_users"
+
+    user_id = Column(BigInteger, primary_key=True)
+    label = Column(String(64), nullable=False, default="Family")
+    added_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
 
 class ApiCache(Base):
@@ -92,7 +107,7 @@ def _create_db_engine(database_url: str) -> Engine:
     )
 
 
-engine: Engine = _create_db_engine(settings.DATABASE_URL)
+engine: Engine = _create_db_engine(config.settings.DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, expire_on_commit=False)
 
 
@@ -105,9 +120,19 @@ def configure_engine(database_url: str) -> Engine:
 
 
 def init_db() -> bool:
-    """Create database tables if they do not exist."""
+    """Create database tables and run idempotent lightweight column migrations."""
     try:
         Base.metadata.create_all(bind=engine)
+        cols = {col["name"] for col in inspect(engine).get_columns("portfolio_holdings")}
+        if "telegram_user_id" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE portfolio_holdings ADD COLUMN telegram_user_id BIGINT"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_portfolio_holdings_telegram_user_id "
+                        "ON portfolio_holdings (telegram_user_id)"
+                    )
+                )
         logger.info("Database schema initialized successfully.")
         return True
     except Exception as exc:
@@ -212,6 +237,77 @@ def cached_fetch(
     raise RuntimeError(f"Unable to fetch data for {cache_key} and no fallback available.")
 
 
+def is_owner_user(user_id: Optional[int]) -> bool:
+    """Return True if user_id matches the primary configured owner."""
+    owner_id = config.settings.ALLOWED_TELEGRAM_USER_ID
+    return user_id is not None and owner_id is not None and user_id == owner_id
+
+
+def is_user_authorized(user_id: Optional[int]) -> bool:
+    """Check if a Telegram user ID is in env allowlist or DB authorized_users table."""
+    if user_id is None:
+        return False
+    if user_id in config.settings.get_env_allowed_user_ids():
+        return True
+    try:
+        with get_db() as db:
+            return db.query(AuthorizedUser).filter(AuthorizedUser.user_id == user_id).first() is not None
+    except Exception as exc:
+        logger.warning("DB authorization lookup failed for user_id=%s: %s", user_id, exc)
+        return False
+
+
+def add_authorized_user(user_id: int, label: str = "Family") -> AuthorizedUser:
+    """Add or update an authorized Telegram user in DB."""
+    clean_label = (label or "Family").strip()[:64] or "Family"
+    with get_db() as db:
+        entry = db.query(AuthorizedUser).filter(AuthorizedUser.user_id == user_id).first()
+        if entry is None:
+            entry = AuthorizedUser(user_id=user_id, label=clean_label)
+            db.add(entry)
+        else:
+            entry.label = clean_label
+        db.flush()
+        db.refresh(entry)
+        return entry
+
+
+def remove_authorized_user(user_id: int) -> bool:
+    """Remove a non-owner authorized user from DB; returns True if deleted."""
+    with get_db() as db:
+        entry = db.query(AuthorizedUser).filter(AuthorizedUser.user_id == user_id).first()
+        if entry is None:
+            return False
+        db.delete(entry)
+        return True
+
+
+def get_all_authorized_users() -> list[dict[str, Any]]:
+    """Return all authorized users from env allowlist and DB."""
+    users_map: dict[int, dict[str, Any]] = {}
+    owner_id = config.settings.ALLOWED_TELEGRAM_USER_ID
+    for uid in sorted(config.settings.get_env_allowed_user_ids()):
+        users_map[uid] = {
+            "user_id": uid,
+            "label": "Owner" if uid == owner_id else "Allowed (Env)",
+            "source": "env",
+            "is_owner": uid == owner_id,
+        }
+    try:
+        with get_db() as db:
+            for row in db.query(AuthorizedUser).order_by(AuthorizedUser.added_at.asc()).all():
+                if row.user_id not in users_map:
+                    users_map[row.user_id] = {
+                        "user_id": row.user_id,
+                        "label": row.label,
+                        "source": "db",
+                        "is_owner": row.user_id == owner_id,
+                    }
+    except Exception as exc:
+        logger.warning("Failed to list DB authorized users: %s", exc)
+    return list(users_map.values())
+
+
 def add_holding(
     symbol: str,
     asset_type: str,
@@ -220,10 +316,12 @@ def add_holding(
     buy_date: date,
     stop_loss: Optional[float] = None,
     target_price: Optional[float] = None,
+    telegram_user_id: Optional[int] = None,
 ) -> PortfolioHolding:
     """Insert a new active holding into portfolio_holdings."""
     with get_db() as db:
         holding = PortfolioHolding(
+            telegram_user_id=telegram_user_id,
             symbol=symbol.upper().strip(),
             asset_type=asset_type.lower().strip(),
             buy_price=float(buy_price),
@@ -239,10 +337,23 @@ def add_holding(
         return holding
 
 
-def get_active_holdings(symbol: Optional[str] = None) -> list[PortfolioHolding]:
-    """Fetch all ACTIVE holdings, optionally filtered by symbol."""
+def get_active_holdings(
+    symbol: Optional[str] = None,
+    telegram_user_id: Optional[int] = None,
+) -> list[PortfolioHolding]:
+    """Fetch ACTIVE holdings, optionally filtered by symbol and/or owner Telegram user ID."""
     with get_db() as db:
         query = db.query(PortfolioHolding).filter(PortfolioHolding.status == "ACTIVE")
+        if telegram_user_id is not None:
+            if is_owner_user(telegram_user_id):
+                query = query.filter(
+                    or_(
+                        PortfolioHolding.telegram_user_id == telegram_user_id,
+                        PortfolioHolding.telegram_user_id.is_(None),
+                    )
+                )
+            else:
+                query = query.filter(PortfolioHolding.telegram_user_id == telegram_user_id)
         if symbol:
             normalized = symbol.upper().strip()
             candidates = {normalized}

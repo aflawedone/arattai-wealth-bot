@@ -22,7 +22,16 @@ from telegram.ext import (
 )
 
 from app import config
-from app.database import add_holding, check_db_health, get_active_holdings
+from app.database import (
+    add_authorized_user,
+    add_holding,
+    check_db_health,
+    get_active_holdings,
+    get_all_authorized_users,
+    is_owner_user,
+    is_user_authorized,
+    remove_authorized_user,
+)
 from app.services.charts import (
     generate_allocation_donut_chart,
     generate_price_forecast_chart,
@@ -198,29 +207,56 @@ def _tax_help_markup() -> InlineKeyboardMarkup:
 def authorized_only(
     func: Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, Any]],
 ) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, Any]]:
-    """Decorator enforcing single-user Telegram access via ALLOWED_TELEGRAM_USER_ID."""
+    """Decorator enforcing Telegram access via env allowlist and DB authorized_users."""
 
     @wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args: Any, **kwargs: Any) -> Any:
         user = update.effective_user
-        allowed_id = config.settings.ALLOWED_TELEGRAM_USER_ID
-        if allowed_id is None or user is None or user.id != allowed_id:
-            logger.warning("Unauthorized Telegram request blocked (user_id=%s)", getattr(user, "id", None))
+        user_id = getattr(user, "id", None)
+        allowed = await asyncio.to_thread(is_user_authorized, user_id)
+        if not allowed:
+            logger.warning("Unauthorized Telegram request blocked (user_id=%s)", user_id)
             cb_query = getattr(update, "callback_query", None)
             eff_msg = getattr(update, "effective_message", None)
             if cb_query is not None:
                 await cb_query.answer("⛔ Unauthorized access.", show_alert=True)
             elif eff_msg is not None:
-                await eff_msg.reply_text(
-                    "⛔ Unauthorized access. This Arth-AI instance is locked to its configured owner."
-                )
+                if user_id is not None:
+                    await eff_msg.reply_text(
+                        "⛔ <b>Access Restricted</b>\n\n"
+                        f"Your Telegram User ID is: <code>{user_id}</code>\n"
+                        "Share this ID with the bot owner so they can authorize you:\n"
+                        f"<code>/allow {user_id}</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                else:
+                    await eff_msg.reply_text("⛔ Unauthorized access.")
             return None
         return await func(update, context, *args, **kwargs)
 
     return wrapper
 
 
-def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str]) -> str:
+def owner_only(
+    func: Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, Any]],
+) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, Any]]:
+    """Decorator restricting admin commands (/allow, /revoke, /users) to the primary owner."""
+
+    @wraps(func)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args: Any, **kwargs: Any) -> Any:
+        user = update.effective_user
+        user_id = getattr(user, "id", None)
+        if not is_owner_user(user_id):
+            eff_msg = getattr(update, "effective_message", None)
+            if eff_msg is not None:
+                await eff_msg.reply_text("⛔ Only the bot owner can manage authorized users.")
+            return None
+        return await func(update, context, *args, **kwargs)
+
+    return wrapper
+
+
+def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], is_owner: bool = False) -> str:
     """Build clean mobile-friendly /start dashboard text with tap-to-copy examples."""
     lines = [
         "<b>Arth-AI — Personal Wealth, Stock &amp; Tax Assistant</b>",
@@ -252,6 +288,8 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str]) -
             "   Ex: <code>/tax INFY.NS</code> or <code>/tax 1500 2100 50 400 equity</code>",
         ]
     )
+    if is_owner:
+        lines.append("• <b>Family Access</b> → /users  |  <code>/allow &lt;id&gt; Father</code>")
     return "\n".join(lines)
 
 
@@ -259,9 +297,10 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str]) -
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start and /help: display interactive menu + examples (verifies DB silently)."""
     _set_awaiting(context, None)
+    user_id = getattr(update.effective_user, "id", None)
     db_ok, _, db_err = await asyncio.to_thread(check_db_health)
-    holdings = await asyncio.to_thread(get_active_holdings) if db_ok else []
-    msg = _build_start_text(len(holdings), db_ok, db_err)
+    holdings = await asyncio.to_thread(get_active_holdings, None, user_id) if db_ok else []
+    msg = _build_start_text(len(holdings), db_ok, db_err, is_owner=is_owner_user(user_id))
     await update.effective_message.reply_text(
         msg,
         parse_mode=ParseMode.HTML,
@@ -708,7 +747,7 @@ async def allocate_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await _execute_allocate(update.effective_message, context.args[0], context.args[1])
 
 
-async def _execute_buy(target_msg: Message, args: list[str]) -> None:
+async def _execute_buy(target_msg: Message, args: list[str], user_id: Optional[int] = None) -> None:
     raw_symbol = args[0].strip()
     try:
         qty = float(args[1].replace(",", ""))
@@ -731,6 +770,7 @@ async def _execute_buy(target_msg: Message, args: list[str]) -> None:
             buy_price=buy_price,
             quantity=qty,
             buy_date=buy_date,
+            telegram_user_id=user_id,
         )
 
         cur = _esc(currency_symbol_for_ticker(resolved_sym))
@@ -792,12 +832,13 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     _set_awaiting(context, None)
-    await _execute_buy(update.effective_message, list(context.args))
+    user_id = getattr(update.effective_user, "id", None)
+    await _execute_buy(update.effective_message, list(context.args), user_id=user_id)
 
 
-async def _execute_portfolio(target_msg: Message) -> None:
+async def _execute_portfolio(target_msg: Message, user_id: Optional[int] = None) -> None:
     try:
-        holdings = await asyncio.to_thread(get_active_holdings)
+        holdings = await asyncio.to_thread(get_active_holdings, None, user_id)
         if not holdings:
             await target_msg.reply_text(
                 "📭 Your portfolio is empty right now.\n\n"
@@ -891,17 +932,18 @@ async def _execute_portfolio(target_msg: Message) -> None:
 async def portfolio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /portfolio: display all active holdings with live CMP, unrealized P&L, and holding days."""
     _set_awaiting(context, None)
-    await _execute_portfolio(update.effective_message)
+    user_id = getattr(update.effective_user, "id", None)
+    await _execute_portfolio(update.effective_message, user_id=user_id)
 
 
-async def _execute_tax(target_msg: Message, args: list[str]) -> None:
+async def _execute_tax(target_msg: Message, args: list[str], user_id: Optional[int] = None) -> None:
     if len(args) == 1:
         raw_symbol = args[0].strip()
         try:
             resolved_sym = await asyncio.to_thread(resolve_ticker, raw_symbol)
-            holdings = await asyncio.to_thread(get_active_holdings, raw_symbol)
+            holdings = await asyncio.to_thread(get_active_holdings, raw_symbol, user_id)
             if not holdings and resolved_sym != raw_symbol.upper():
-                holdings = await asyncio.to_thread(get_active_holdings, resolved_sym)
+                holdings = await asyncio.to_thread(get_active_holdings, resolved_sym, user_id)
             if not holdings:
                 await target_msg.reply_text(
                     f"No active holdings found for <b>{_esc(raw_symbol.upper())}</b>.\n\n"
@@ -1045,7 +1087,104 @@ async def tax_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     _set_awaiting(context, None)
-    await _execute_tax(update.effective_message, args)
+    user_id = getattr(update.effective_user, "id", None)
+    await _execute_tax(update.effective_message, args, user_id=user_id)
+
+
+@owner_only
+async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /allow <telegram_user_id> [label]: authorize a family member."""
+    args = list(context.args or [])
+    if not args:
+        await update.effective_message.reply_text(
+            "<b>👥 Authorize a Family Member</b>\n\n"
+            "<b>Usage:</b> <code>/allow &lt;telegram_user_id&gt; [label]</code>\n"
+            "<b>Examples:</b>\n"
+            "• <code>/allow 123456789 Father</code>\n"
+            "• <code>/allow 987654321 Sister</code>\n\n"
+            "<i>Tip: Ask them to open @Arthik_Financial_Bot and tap Start — the bot will show them their exact ID to share with you.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    try:
+        target_id = int(args[0].strip())
+    except ValueError:
+        await update.effective_message.reply_text(
+            "⚠️ User ID must be a number, e.g. <code>/allow 123456789 Father</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    label = " ".join(args[1:]).strip() or "Family"
+    entry = await asyncio.to_thread(add_authorized_user, target_id, label)
+    await update.effective_message.reply_text(
+        f"✅ <b>Authorized!</b>\n"
+        f"• <b>User ID:</b> <code>{entry.user_id}</code>\n"
+        f"• <b>Label:</b> {_esc(entry.label)}\n\n"
+        f"They can now open the bot and tap /start with their own private portfolio.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@owner_only
+async def revoke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /revoke <telegram_user_id>: remove an authorized family member."""
+    args = list(context.args or [])
+    if not args:
+        await update.effective_message.reply_text(
+            "Usage: <code>/revoke &lt;telegram_user_id&gt;</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    try:
+        target_id = int(args[0].strip())
+    except ValueError:
+        await update.effective_message.reply_text("⚠️ User ID must be a number.")
+        return
+
+    if is_owner_user(target_id):
+        await update.effective_message.reply_text("⛔ Cannot revoke the primary owner.")
+        return
+    if target_id in config.settings.get_env_allowed_user_ids():
+        await update.effective_message.reply_text(
+            "⚠️ That ID is configured in Render environment variables — remove it from Render to revoke.",
+        )
+        return
+
+    removed = await asyncio.to_thread(remove_authorized_user, target_id)
+    if removed:
+        await update.effective_message.reply_text(
+            f"🗑️ Removed access for <code>{target_id}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.effective_message.reply_text(
+            f"No database authorization entry found for <code>{target_id}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+@owner_only
+async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /users: list all authorized Telegram users."""
+    users = await asyncio.to_thread(get_all_authorized_users)
+    lines = ["<b>👥 Authorized Family Users</b>\n"]
+    for u in users:
+        role = "👑 " if u["is_owner"] else "👤 "
+        lines.append(f"{role}<b>{_esc(u['label'])}</b>: <code>{u['user_id']}</code>")
+    lines.append(
+        "\n<b>To add your Father or Sister:</b>\n"
+        "• Ask them to send /start to this bot (it prints their ID)\n"
+        "• Then run: <code>/allow &lt;id&gt; Father</code> or <code>/allow &lt;id&gt; Sister</code>\n"
+        "• Remove anytime with: <code>/revoke &lt;id&gt;</code>"
+    )
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        reply_markup=_back_to_menu_keyboard(),
+    )
 
 
 def _search_usage_text() -> str:
@@ -1192,15 +1331,16 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     data = query.data or ""
     target_msg = query.message
+    user_id = getattr(update.effective_user, "id", None)
     if target_msg is None:
         return
 
     if data == "menu:home":
         _set_awaiting(context, None)
         db_ok, _, db_err = await asyncio.to_thread(check_db_health)
-        holdings = await asyncio.to_thread(get_active_holdings) if db_ok else []
+        holdings = await asyncio.to_thread(get_active_holdings, None, user_id) if db_ok else []
         await target_msg.reply_text(
-            _build_start_text(len(holdings), db_ok, db_err),
+            _build_start_text(len(holdings), db_ok, db_err, is_owner=is_owner_user(user_id)),
             parse_mode=ParseMode.HTML,
             reply_markup=_main_menu_keyboard(),
         )
@@ -1223,7 +1363,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     if data == "cmd:portfolio":
         _set_awaiting(context, None)
-        await _execute_portfolio(target_msg)
+        await _execute_portfolio(target_msg, user_id=user_id)
         return
 
     if data == "prompt:search":
@@ -1313,7 +1453,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if data.startswith("run:tax:sym:"):
         _set_awaiting(context, None)
         sym = data.split(":", 3)[3]
-        await _execute_tax(target_msg, [sym])
+        await _execute_tax(target_msg, [sym], user_id=user_id)
         return
 
     if data.startswith("run:tax:"):
@@ -1326,7 +1466,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "fd_tds": ["100", "115", "4000", "365", "fd"],
         }
         if preset in presets:
-            await _execute_tax(target_msg, presets[preset])
+            await _execute_tax(target_msg, presets[preset], user_id=user_id)
         return
 
 
@@ -1337,6 +1477,7 @@ async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not text:
         return
 
+    user_id = getattr(update.effective_user, "id", None)
     awaiting = _get_awaiting(context)
     if not awaiting:
         if text.lower() in {"hi", "hello", "hey", "menu", "help", "start"}:
@@ -1373,9 +1514,9 @@ async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
                 reply_markup=_back_to_menu_keyboard(),
             )
             return
-        await _execute_buy(update.effective_message, parts)
+        await _execute_buy(update.effective_message, parts, user_id=user_id)
     elif awaiting == "tax":
-        await _execute_tax(update.effective_message, parts)
+        await _execute_tax(update.effective_message, parts, user_id=user_id)
 
 
 def register_handlers(application: Application) -> None:
@@ -1393,5 +1534,8 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("buy", buy_command))
     application.add_handler(CommandHandler("portfolio", portfolio_command))
     application.add_handler(CommandHandler("tax", tax_command))
+    application.add_handler(CommandHandler("allow", allow_command))
+    application.add_handler(CommandHandler("revoke", revoke_command))
+    application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CallbackQueryHandler(button_callback_handler))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guided_text_handler))

@@ -173,7 +173,7 @@ def test_authorized_only_and_buy_portfolio_handlers(isolated_db, authorized_user
     unauth_update, _ = _make_update(111111)
     ctx = SimpleNamespace(args=[])
     asyncio.run(handlers.start_command(unauth_update, ctx))
-    assert "Unauthorized" in unauth_update.effective_message.reply_text.call_args.args[0]
+    assert "Access Restricted" in unauth_update.effective_message.reply_text.call_args.args[0]
 
     # Authorized user can run /start
     auth_update, _ = _make_update(authorized_user)
@@ -511,3 +511,64 @@ def test_company_search_and_past_day_vs_today_comparison(isolated_db, authorized
     plain_update.effective_message.text = "Tata"
     asyncio.run(handlers.guided_text_handler(plain_update, SimpleNamespace(user_data={})))
     assert "Growth: +9.00 pts" in plain_status.edit_text.call_args.args[0]
+
+
+def test_family_authorization_and_portfolio_isolation(isolated_db, authorized_user, monkeypatch):
+    from app import config
+
+    father_id = 2222222222
+    sister_id = 3333333333
+    stranger_id = 4444444444
+
+    # Comma-separated env IDs parse cleanly
+    monkeypatch.setenv("ALLOWED_TELEGRAM_USER_ID", f"{authorized_user},{father_id}")
+    env_settings = config.Settings.from_env()
+    assert env_settings.ALLOWED_TELEGRAM_USER_ID == authorized_user
+    assert env_settings.get_env_allowed_user_ids() == {authorized_user, father_id}
+
+    # Unauthorized user gets their own Telegram User ID printed cleanly
+    unauth_update, _ = _make_update(sister_id)
+    asyncio.run(handlers.start_command(unauth_update, SimpleNamespace(args=[], user_data={})))
+    unauth_reply = unauth_update.effective_message.reply_text.call_args.args[0]
+    assert str(sister_id) in unauth_reply
+    assert f"/allow {sister_id}" in unauth_reply
+
+    # Non-owner cannot run /allow
+    non_owner_update, _ = _make_update(sister_id)
+    asyncio.run(handlers.allow_command(non_owner_update, SimpleNamespace(args=[str(stranger_id)])))
+    assert "Only the bot owner" in non_owner_update.effective_message.reply_text.call_args.args[0]
+
+    # Owner authorizes Sister via /allow
+    allow_update, _ = _make_update(authorized_user)
+    asyncio.run(handlers.allow_command(allow_update, SimpleNamespace(args=[str(sister_id), "Sister"])))
+    assert "Authorized" in allow_update.effective_message.reply_text.call_args.args[0]
+    assert database.is_user_authorized(sister_id) is True
+    assert database.is_user_authorized(stranger_id) is False
+
+    # Sister can now run /start
+    sister_start, _ = _make_update(sister_id)
+    asyncio.run(handlers.start_command(sister_start, SimpleNamespace(args=[], user_data={})))
+    assert "Arth-AI" in sister_start.effective_message.reply_text.call_args.args[0]
+
+    # Portfolios are isolated per family member
+    monkeypatch.setattr(handlers, "resolve_ticker", lambda s: "TCS.NS" if "TCS" in s.upper() else "INFY.NS")
+    owner_buy, _ = _make_update(authorized_user)
+    asyncio.run(handlers.buy_command(owner_buy, SimpleNamespace(args=["TCS", "5", "4000", "2025-01-01"], user_data={})))
+
+    sister_buy, _ = _make_update(sister_id)
+    asyncio.run(handlers.buy_command(sister_buy, SimpleNamespace(args=["INFY", "10", "1500", "2025-01-01"], user_data={})))
+
+    owner_holdings = database.get_active_holdings(telegram_user_id=authorized_user)
+    sister_holdings = database.get_active_holdings(telegram_user_id=sister_id)
+    assert [h.symbol for h in owner_holdings] == ["TCS.NS"]
+    assert [h.symbol for h in sister_holdings] == ["INFY.NS"]
+
+    # Owner can view /users and revoke access
+    users_update, _ = _make_update(authorized_user)
+    asyncio.run(handlers.users_command(users_update, SimpleNamespace(args=[])))
+    users_text = users_update.effective_message.reply_text.call_args.args[0]
+    assert "Sister" in users_text and str(sister_id) in users_text
+
+    revoke_update, _ = _make_update(authorized_user)
+    asyncio.run(handlers.revoke_command(revoke_update, SimpleNamespace(args=[str(sister_id)])))
+    assert database.is_user_authorized(sister_id) is False
