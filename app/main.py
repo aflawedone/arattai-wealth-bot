@@ -1,0 +1,256 @@
+"""FastAPI entrypoint, Telegram webhook handler, /health keep-alive, and 09:00 AM IST scheduler."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import FastAPI, Header, HTTPException, Request
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import Application
+
+from app.config import settings
+from app.database import check_db_health, get_active_holdings, init_db
+from app.handlers import register_handlers
+from app.services.market_data import (
+    currency_symbol_for_ticker,
+    fetch_finnhub_news,
+    fetch_gold_silver_rates,
+    fetch_live_price,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+DEFAULT_STOP_LOSS_PCT = -7.0
+DEFAULT_TARGET_PCT = 15.0
+
+
+def build_morning_briefing_text() -> str:
+    """Compile daily 09:00 AM IST global cues, Gold/Silver rates, and portfolio stop-loss/target alerts."""
+    now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
+    lines = [
+        f"☀️ <b>Arth-AI Morning Briefing — {now_ist.strftime('%a, %d %b %Y')} (09:00 IST)</b>\n",
+        "<b>Global &amp; Indian Market Cues:</b>",
+    ]
+
+    cues = [
+        ("^NSEI", "Nifty 50", ""),
+        ("^BSESN", "Sensex", ""),
+        ("^GSPC", "S&P 500", ""),
+        ("^IXIC", "Nasdaq", ""),
+    ]
+    for sym, label, _ in cues:
+        try:
+            cmp_val, prev_val, _ = fetch_live_price(sym)
+            if cmp_val is not None:
+                chg_pct = ((cmp_val - prev_val) / prev_val * 100.0) if prev_val else 0.0
+                dot = "🟢" if chg_pct >= 0 else "🔴"
+                lines.append(f"• {dot} <b>{label}:</b> {cmp_val:,.2f} ({chg_pct:+.2f}%)")
+        except Exception as exc:
+            logger.debug("Briefing cue skipped for %s: %s", sym, exc)
+
+    try:
+        metals = fetch_gold_silver_rates()
+        gold_s = f"Rs {metals['goldbees_price']:,.2f}" if metals.get("goldbees_price") else "N/A"
+        silver_s = f"Rs {metals['silverbees_price']:,.2f}" if metals.get("silverbees_price") else "N/A"
+        lines.append(f"\n<b>Gold &amp; Silver ETFs:</b> GOLDBEES {gold_s}  |  SILVERBEES {silver_s}")
+    except Exception as exc:
+        logger.debug("Briefing metals lookup failed: %s", exc)
+
+    try:
+        news, _ = fetch_finnhub_news(category="general", limit=2)
+        if news:
+            lines.append("\n<b>Macro Headlines:</b>")
+            for item in news[:2]:
+                lines.append(f"• {html.escape(item['headline'])}")
+    except Exception:
+        pass
+
+    holdings = get_active_holdings()
+    alerts: list[str] = []
+    if holdings:
+        seen_prices: dict[str, Optional[float]] = {}
+        for h in holdings:
+            if h.symbol not in seen_prices:
+                try:
+                    cmp_val, _, _ = fetch_live_price(h.symbol)
+                except Exception:
+                    cmp_val = None
+                seen_prices[h.symbol] = cmp_val
+            cmp_val = seen_prices[h.symbol]
+            if cmp_val is None or h.buy_price <= 0:
+                continue
+            pnl_pct = ((cmp_val - h.buy_price) / h.buy_price) * 100.0
+            cur = currency_symbol_for_ticker(h.symbol)
+
+            if h.stop_loss is not None and cmp_val <= h.stop_loss:
+                alerts.append(
+                    f"🛑 <b>{html.escape(h.symbol)}</b> hit custom Stop-Loss ({cur} {cmp_val:,.2f} <= {cur} {h.stop_loss:,.2f})"
+                )
+            elif h.target_price is not None and cmp_val >= h.target_price:
+                alerts.append(
+                    f"🎯 <b>{html.escape(h.symbol)}</b> hit custom Target ({cur} {cmp_val:,.2f} >= {cur} {h.target_price:,.2f})"
+                )
+            elif pnl_pct <= DEFAULT_STOP_LOSS_PCT:
+                alerts.append(
+                    f"🛑 <b>{html.escape(h.symbol)}</b> Stop-Loss Alert: {pnl_pct:+.2f}% (CMP {cur} {cmp_val:,.2f})"
+                )
+            elif pnl_pct >= DEFAULT_TARGET_PCT:
+                alerts.append(
+                    f"🎯 <b>{html.escape(h.symbol)}</b> Target Alert: {pnl_pct:+.2f}% (CMP {cur} {cmp_val:,.2f})"
+                )
+
+    lines.append("\n<b>Portfolio Stop-Loss / Target Alerts:</b>")
+    if alerts:
+        lines.extend(alerts)
+    elif holdings:
+        lines.append(f"• All {len(holdings)} active holdings within normal range (-7% / +15%).")
+    else:
+        lines.append("• No active holdings saved yet. Use /buy to track stocks.")
+
+    return "\n".join(lines)
+
+
+async def send_daily_morning_briefing(ptb_app: Optional[Application]) -> None:
+    """Scheduled APScheduler job sending the 09:00 AM IST briefing to ALLOWED_TELEGRAM_USER_ID."""
+    if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN or settings.ALLOWED_TELEGRAM_USER_ID is None:
+        logger.info("Skipping scheduled morning briefing: Telegram bot or ALLOWED_TELEGRAM_USER_ID not configured.")
+        return
+
+    try:
+        text = await asyncio.to_thread(build_morning_briefing_text)
+        await ptb_app.bot.send_message(
+            chat_id=settings.ALLOWED_TELEGRAM_USER_ID,
+            text=text,
+            parse_mode=ParseMode.HTML,
+        )
+        logger.info("Daily 09:00 IST morning briefing sent successfully.")
+    except Exception as exc:
+        logger.error("Failed to send morning briefing: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize DB, Telegram Application (webhook mode), and 09:00 AM IST APScheduler."""
+    init_db()
+
+    ptb_app: Optional[Application] = None
+    if settings.TELEGRAM_BOT_TOKEN:
+        ptb_app = Application.builder().token(settings.TELEGRAM_BOT_TOKEN).build()
+        register_handlers(ptb_app)
+        await ptb_app.initialize()
+        await ptb_app.start()
+
+        if settings.WEBHOOK_URL:
+            webhook_endpoint = f"{settings.WEBHOOK_URL.rstrip('/')}/webhook"
+            try:
+                kwargs: dict[str, Any] = {"url": webhook_endpoint}
+                if settings.WEBHOOK_SECRET:
+                    kwargs["secret_token"] = settings.WEBHOOK_SECRET
+                await ptb_app.bot.set_webhook(**kwargs)
+                logger.info("Telegram webhook registered at %s", webhook_endpoint)
+            except Exception as exc:
+                logger.warning("Failed to set Telegram webhook (continuing startup): %s", exc)
+    else:
+        logger.warning("TELEGRAM_BOT_TOKEN not set; running FastAPI health/API server without active bot token.")
+
+    scheduler = AsyncIOScheduler(timezone=settings.TIMEZONE)
+    scheduler.add_job(
+        send_daily_morning_briefing,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=0, timezone=settings.TIMEZONE),
+        args=[ptb_app],
+        id="daily_morning_briefing",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info("APScheduler started (Mon-Fri 09:00 %s).", settings.TIMEZONE)
+
+    app.state.ptb_app = ptb_app
+    app.state.scheduler = scheduler
+
+    try:
+        yield
+    finally:
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+        if ptb_app is not None:
+            try:
+                await ptb_app.stop()
+                await ptb_app.shutdown()
+            except Exception as exc:
+                logger.warning("Error during Telegram application shutdown: %s", exc)
+
+
+app = FastAPI(
+    title="Arth-AI Wealth & Stock Bot",
+    version="1.0.0",
+    description="24/7 Personal Indian & Global Wealth, Quant Forecasting, and Tax Telegram Bot.",
+    lifespan=lifespan,
+)
+
+
+@app.get("/")
+async def root() -> dict[str, str]:
+    """Basic root endpoint."""
+    return {"service": "Arth-AI Wealth & Stock Bot", "status": "running"}
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    """UptimeRobot keep-alive and Render healthcheck endpoint."""
+    db_ok, backend, db_err = await asyncio.to_thread(check_db_health)
+    scheduler: Optional[AsyncIOScheduler] = getattr(app.state, "scheduler", None)
+    ptb_app: Optional[Application] = getattr(app.state, "ptb_app", None)
+    now_ist = datetime.now(ZoneInfo(settings.TIMEZONE)).isoformat()
+
+    return {
+        "status": "ok",
+        "database": "connected" if db_ok else "degraded",
+        "database_backend": backend,
+        "database_error": db_err,
+        "bot_configured": ptb_app is not None,
+        "scheduler_running": bool(scheduler and scheduler.running),
+        "timestamp_ist": now_ist,
+    }
+
+
+@app.post("/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
+) -> dict[str, bool]:
+    """Receive asynchronous Telegram webhook updates."""
+    if settings.WEBHOOK_SECRET and x_telegram_bot_api_secret_token != settings.WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid webhook secret token.")
+
+    ptb_app: Optional[Application] = getattr(app.state, "ptb_app", None)
+    if ptb_app is None:
+        raise HTTPException(status_code=503, detail="Telegram bot token is not configured.")
+
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+
+    try:
+        update = Update.de_json(payload, ptb_app.bot)
+        if update is not None:
+            await ptb_app.process_update(update)
+    except Exception as exc:
+        logger.exception("Error processing Telegram update: %s", exc)
+        # Return 200 to Telegram so failed updates do not infinitely retry-loop
+        return {"ok": False}
+
+    return {"ok": True}

@@ -1,0 +1,387 @@
+"""Unit and integration tests for quant_engine, market_data, ipo_service, database cache, handlers, and FastAPI."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+from app import database, handlers, main
+from app.services.ipo_service import score_ipo
+from app.services.market_data import _parse_ratescan_payload, calculate_rd_maturity
+from app.services.quant_engine import (
+    build_allocation_plan,
+    compute_technical_indicators,
+    filter_and_rank_fundamentals,
+    forecast_ridge_15d,
+    generate_signal,
+)
+
+
+def _make_synthetic_ohlcv(days: int = 180) -> pd.DataFrame:
+    dates = pd.bdate_range(end=datetime(2026, 12, 24), periods=days)
+    rng = np.random.default_rng(42)
+    returns = rng.normal(0.001, 0.012, size=days)
+    closes = 1000.0 * np.cumprod(1.0 + returns)
+    return pd.DataFrame(
+        {
+            "Open": closes * 0.995,
+            "High": closes * 1.01,
+            "Low": closes * 0.99,
+            "Close": closes,
+            "Volume": np.full(days, 100_000.0),
+        },
+        index=dates,
+    )
+
+
+def test_quant_indicators_and_ridge_forecast():
+    df = _make_synthetic_ohlcv(180)
+    ind = compute_technical_indicators(df)
+    assert 0.0 <= ind["rsi_14"] <= 100.0
+    assert ind["support"] <= ind["resistance"]
+    assert ind["dma_20"] > 0 and ind["dma_50"] > 0
+
+    fc_dates, fc_prices = forecast_ridge_15d(df, horizon=15)
+    assert len(fc_dates) == 15
+    assert len(fc_prices) == 15
+    assert all(p > 0 for p in fc_prices)
+
+    sig = generate_signal(
+        current_price=100.0,
+        target_15d=106.0,
+        rsi_14=55.0,
+        macd=1.2,
+        macd_signal=0.8,
+        dma_20=98.0,
+        dma_50=94.0,
+    )
+    assert sig == "Buy"
+
+
+def test_fundamental_screener_ranking():
+    stocks = [
+        {"symbol": "A.NS", "name": "Alpha", "roe_pct": 28.0, "debt_to_equity_ratio": 0.1, "eps_growth_pct": 18.0, "pe_ratio": 24.0},
+        {"symbol": "B.NS", "name": "Beta", "roe_pct": 12.0, "debt_to_equity_ratio": 0.2, "eps_growth_pct": 15.0, "pe_ratio": 20.0},
+        {"symbol": "C.NS", "name": "Gamma", "roe_pct": 22.0, "debt_to_equity_ratio": 1.8, "eps_growth_pct": 20.0, "pe_ratio": 18.0},
+        {"symbol": "D.NS", "name": "Delta", "roe_pct": 19.0, "debt_to_equity_ratio": 0.4, "eps_growth_pct": 10.0, "pe_ratio": 22.0},
+    ]
+    res = filter_and_rank_fundamentals(stocks, top_n=3)
+    assert res["strict_count"] == 2
+    assert [p["symbol"] for p in res["top_picks"][:2]] == ["A.NS", "D.NS"]
+
+
+def test_allocation_plan_profiles():
+    plan = build_allocation_plan(100000, "moderate")
+    assert plan["amount"] == 100000.0
+    assert sum(b["pct"] for b in plan["allocations"]) == 100.0
+    assert sum(b["amount"] for b in plan["allocations"]) == 100000.0
+
+    with pytest.raises(ValueError):
+        build_allocation_plan(100000, "ultra_yolo")
+
+
+def test_rd_quarterly_compounding_and_ratescan_parser():
+    rd = calculate_rd_maturity(monthly_deposit=10_000.0, annual_rate_pct=7.2, months=12)
+    assert rd["total_deposited"] == 120_000.0
+    assert 124_400.0 < rd["maturity_amount"] < 125_200.0
+
+    parsed = _parse_ratescan_payload(
+        {"data": [{"bank": "SBI", "rate": "6.80%", "tenure": "2Y"}, {"bank": "Union", "rate": 7.3, "tenure": "399D"}]}
+    )
+    assert parsed[0]["bank"] == "Union"
+    assert parsed[0]["rate_pct"] == 7.3
+
+    parsed_v1 = _parse_ratescan_payload(
+        {"results": [{"bankName": "Punjab & Sind Bank", "ratePercent": 7.1, "tenure": {"label": "400 days"}}]}
+    )
+    assert parsed_v1[0]["bank"] == "Punjab & Sind Bank"
+    assert parsed_v1[0]["tenure"] == "400 days"
+
+
+def test_ipo_scoring_logic():
+    strong = score_ipo(
+        {
+            "name": "Test Tech Ltd",
+            "qib_subscription": "25.4x",
+            "fresh_issue_pct": 80,
+            "pe_ratio": 22,
+            "peer_pe": 30,
+        }
+    )
+    assert strong["verdict"] == "Strong Subscribe"
+
+    weak = score_ipo(
+        {
+            "name": "Exit Co",
+            "qib_subscription": 1.2,
+            "fresh_issue_pct": 10,
+            "pe_ratio": 60,
+            "peer_pe": 30,
+        }
+    )
+    assert weak["verdict"] == "Avoid / Wait"
+
+
+def test_db_ttl_cache_and_stale_fallback(isolated_db):
+    calls = {"count": 0}
+
+    def live_fn():
+        calls["count"] += 1
+        return {"price": 1525.5}
+
+    val1, src1 = database.cached_fetch("stock:INFY.NS", ttl_seconds=300, fetcher=live_fn)
+    val2, src2 = database.cached_fetch("stock:INFY.NS", ttl_seconds=300, fetcher=live_fn)
+    assert val1 == val2 == {"price": 1525.5}
+    assert src1 == "live"
+    assert src2 == "cache"
+    assert calls["count"] == 1
+
+    # Force expiry and simulate API outage -> stale cache should serve cleanly
+    with database.get_db() as db:
+        entry = db.query(database.ApiCache).filter_by(cache_key="stock:INFY.NS").first()
+        entry.expires_at = database._utcnow_naive() - timedelta(minutes=10)
+
+    def failing_fn():
+        raise ConnectionError("Rate limited")
+
+    val3, src3 = database.cached_fetch("stock:INFY.NS", ttl_seconds=300, fetcher=failing_fn)
+    assert val3 == {"price": 1525.5}
+    assert src3 == "stale_cache"
+
+
+def _make_update(user_id: int):
+    status_msg = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+    msg = SimpleNamespace(
+        reply_text=AsyncMock(return_value=status_msg),
+        reply_photo=AsyncMock(),
+    )
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        effective_message=msg,
+    ), status_msg
+
+
+def test_authorized_only_and_buy_portfolio_handlers(isolated_db, authorized_user, monkeypatch):
+    # Unauthorized user must be rejected
+    unauth_update, _ = _make_update(111111)
+    ctx = SimpleNamespace(args=[])
+    asyncio.run(handlers.start_command(unauth_update, ctx))
+    assert "Unauthorized" in unauth_update.effective_message.reply_text.call_args.args[0]
+
+    # Authorized user can run /start
+    auth_update, _ = _make_update(authorized_user)
+    asyncio.run(handlers.start_command(auth_update, ctx))
+    assert "Arth-AI" in auth_update.effective_message.reply_text.call_args.args[0]
+
+    # Authorized user logs a trade via /buy and checks /portfolio & /tax
+    monkeypatch.setattr(handlers, "resolve_ticker", lambda s: "INFY.NS")
+    monkeypatch.setattr(handlers, "fetch_live_price", lambda s: (1800.0, 1750.0, "mock"))
+
+    buy_update, _ = _make_update(authorized_user)
+    buy_ctx = SimpleNamespace(args=["INFY", "10", "1500", "2024-01-10"])
+    asyncio.run(handlers.buy_command(buy_update, buy_ctx))
+    assert "Trade Logged" in buy_update.effective_message.reply_text.call_args.args[0]
+
+    port_update, status_msg = _make_update(authorized_user)
+    asyncio.run(handlers.portfolio_command(port_update, SimpleNamespace(args=[])))
+    port_text = status_msg.edit_text.call_args.args[0]
+    assert "INFY.NS" in port_text
+    assert "+3,000.00" in port_text
+
+    tax_update, _ = _make_update(authorized_user)
+    asyncio.run(handlers.tax_command(tax_update, SimpleNamespace(args=["INFY.NS"])))
+    tax_text = tax_update.effective_message.reply_text.call_args.args[0]
+    assert "INFY.NS" in tax_text
+    assert "Net Take-Home Profit" in tax_text
+
+
+def test_predict_allocate_rates_trends_screen_ipo_handlers(isolated_db, authorized_user, monkeypatch):
+    # /predict
+    df = _make_synthetic_ohlcv(120)
+    monkeypatch.setattr(
+        handlers,
+        "analyze_stock",
+        lambda ticker: {
+            "symbol": "TCS.NS",
+            "name": "Tata Consultancy Services",
+            "currency": "Rs",
+            "current_price": 4100.0,
+            "target_15d": 4250.0,
+            "upside_pct": 3.66,
+            "signal": "Buy",
+            "rsi_14": 54.2,
+            "macd": 12.5,
+            "macd_signal": 9.1,
+            "dma_20": 4020.0,
+            "dma_50": 3950.0,
+            "dma_200": 3880.0,
+            "support": 3910.0,
+            "resistance": 4180.0,
+            "pe_ratio": 28.5,
+            "roe_pct": 51.2,
+            "debt_to_equity_ratio": 0.08,
+            "sentiment": {"sentiment": "N/A", "headlines": []},
+            "chart_data": {
+                "dates": df.index.to_pydatetime().tolist(),
+                "closes": df["Close"].tolist(),
+                "dma_20": df["Close"].rolling(20).mean().tolist(),
+                "dma_50": df["Close"].rolling(50).mean().tolist(),
+                "forecast_dates": [datetime(2026, 12, 25) + timedelta(days=i) for i in range(15)],
+                "forecast_prices": [4100.0 + i * 10.0 for i in range(15)],
+            },
+        },
+    )
+    pred_update, pred_status = _make_update(authorized_user)
+    asyncio.run(handlers.predict_command(pred_update, SimpleNamespace(args=["TCS"])))
+    pred_update.effective_message.reply_photo.assert_awaited_once()
+    assert "TCS.NS" in pred_update.effective_message.reply_photo.call_args.kwargs["caption"]
+    pred_status.delete.assert_awaited_once()
+
+    # /allocate
+    alloc_update, _ = _make_update(authorized_user)
+    asyncio.run(handlers.allocate_command(alloc_update, SimpleNamespace(args=["100000", "moderate"])))
+    alloc_update.effective_message.reply_photo.assert_awaited_once()
+    assert "Moderate Risk" in alloc_update.effective_message.reply_photo.call_args.kwargs["caption"]
+
+    # /rates
+    monkeypatch.setattr(
+        handlers,
+        "fetch_gold_silver_rates",
+        lambda: {
+            "goldbees_price": 62.5,
+            "goldbees_change_pct": 0.8,
+            "silverbees_price": 88.2,
+            "silverbees_change_pct": 1.1,
+            "spot_xau_usd": 2650.0,
+            "spot_xag_usd": 31.2,
+        },
+    )
+    monkeypatch.setattr(
+        handlers,
+        "fetch_psu_fd_rates",
+        lambda: ([{"bank": "Union Bank of India", "rate_pct": 7.3, "senior_rate_pct": 7.8, "tenure": "399D"}], "cache"),
+    )
+    rates_update, rates_status = _make_update(authorized_user)
+    asyncio.run(handlers.rates_command(rates_update, SimpleNamespace(args=[])))
+    rates_text = rates_status.edit_text.call_args.args[0]
+    assert "GOLDBEES.NS" in rates_text
+    assert "Union Bank of India" in rates_text
+    assert "RD Maturity Calculator" in rates_text
+
+    # /trends
+    monkeypatch.setattr(
+        handlers,
+        "analyze_macro_trends",
+        lambda: {
+            "ranked_sectors": [
+                {
+                    "symbol": "SOXX",
+                    "label": "Global Semiconductors",
+                    "ret_30d_pct": 6.4,
+                    "ret_90d_pct": 14.2,
+                    "above_50dma": True,
+                    "momentum_score": 11.0,
+                }
+            ],
+            "top_sector": {
+                "symbol": "SOXX",
+                "label": "Global Semiconductors",
+                "ret_30d_pct": 6.4,
+                "ret_90d_pct": 14.2,
+            },
+            "macro_news": [],
+        },
+    )
+    trends_update, trends_status = _make_update(authorized_user)
+    asyncio.run(handlers.trends_command(trends_update, SimpleNamespace(args=[])))
+    assert "SOXX" in trends_status.edit_text.call_args.args[0]
+
+    # /screen
+    monkeypatch.setattr(
+        handlers,
+        "screen_sector",
+        lambda s: {
+            "sector": "IT",
+            "strict_count": 1,
+            "screened_count": 5,
+            "strict_criteria_met_for_all": True,
+            "top_picks": [
+                {
+                    "symbol": "TCS.NS",
+                    "name": "TCS",
+                    "currency": "Rs",
+                    "current_price": 4100.0,
+                    "roe_pct": 51.0,
+                    "debt_to_equity_ratio": 0.08,
+                    "eps_growth_pct": 9.5,
+                    "pe_ratio": 28.0,
+                }
+            ],
+        },
+    )
+    screen_update, screen_status = _make_update(authorized_user)
+    asyncio.run(handlers.screen_command(screen_update, SimpleNamespace(args=["IT"])))
+    assert "TCS.NS" in screen_status.edit_text.call_args.args[0]
+
+    # /ipo
+    monkeypatch.setattr(
+        handlers,
+        "fetch_active_ipos",
+        lambda: ({"ipos": [], "feed_status": "Live NSE Public Feed"}, "live"),
+    )
+    ipo_update, ipo_status = _make_update(authorized_user)
+    asyncio.run(handlers.ipo_command(ipo_update, SimpleNamespace(args=[])))
+    assert "NSE Mainboard IPO Tracker" in ipo_status.edit_text.call_args.args[0]
+
+
+def test_morning_briefing_stop_loss_and_target_alerts(isolated_db, monkeypatch):
+    database.add_holding("TCS.NS", "equity", buy_price=4000.0, quantity=5.0, buy_date=date(2025, 1, 1))
+    database.add_holding("INFY.NS", "equity", buy_price=1500.0, quantity=10.0, buy_date=date(2025, 1, 1))
+
+    def mock_price(sym: str):
+        prices = {
+            "^NSEI": (24200.0, 24100.0, "mock"),
+            "^BSESN": (80100.0, 79900.0, "mock"),
+            "^GSPC": (6020.0, 6000.0, "mock"),
+            "^IXIC": (19800.0, 19700.0, "mock"),
+            "TCS.NS": (3600.0, 3700.0, "mock"),   # -10% => stop-loss alert
+            "INFY.NS": (1800.0, 1750.0, "mock"),  # +20% => target alert
+        }
+        return prices.get(sym, (100.0, 100.0, "mock"))
+
+    monkeypatch.setattr(main, "fetch_live_price", mock_price)
+    monkeypatch.setattr(
+        main,
+        "fetch_gold_silver_rates",
+        lambda: {"goldbees_price": 62.5, "silverbees_price": 88.2},
+    )
+    monkeypatch.setattr(main, "fetch_finnhub_news", lambda category="general", limit=2: ([], "unconfigured"))
+
+    text = main.build_morning_briefing_text()
+    assert "Stop-Loss Alert" in text and "TCS.NS" in text
+    assert "Target Alert" in text and "INFY.NS" in text
+
+
+def test_fastapi_health_root_and_webhook_guard(isolated_db):
+    with TestClient(main.app) as client:
+        r_root = client.get("/")
+        assert r_root.status_code == 200
+        assert r_root.json()["status"] == "running"
+
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        body = r_health.json()
+        assert body["status"] == "ok"
+        assert body["database"] == "connected"
+        assert body["scheduler_running"] is True
+
+        # Without TELEGRAM_BOT_TOKEN configured, /webhook cleanly returns 503
+        r_hook = client.post("/webhook", json={"update_id": 1})
+        assert r_hook.status_code == 503

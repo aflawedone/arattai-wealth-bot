@@ -1,0 +1,107 @@
+# Arth-AI — 24/7 Personal Wealth, Stock & Tax Telegram Bot
+
+Arth-AI is a modular, production-ready Telegram bot built with **FastAPI**, **python-telegram-bot**, **scikit-learn**, **yfinance**, **matplotlib**, and **Neon PostgreSQL**, designed for 100% free-tier 24/7 hosting on **Render** + **UptimeRobot**.
+
+---
+
+## Features & Bot Commands
+
+| Command | Example | Description |
+|---|---|---|
+| `/start` | `/start` | Displays command menu and verifies active 24/7 database connection. |
+| `/predict <ticker>` | `/predict TCS.NS`, `/predict NVDA` | Auto-detects `.NS` for Indian tickers; computes RSI(14), MACD, 20/50-DMA, Ridge 15D forecast, support/resistance, P/E, ROE, and sends a dark-mode PNG chart. |
+| `/screen <sector>` | `/screen IT`, `/screen US_TECH` | Screens sector leaders for `ROE > 15%`, `Debt/Equity < 1.0`, and positive EPS growth; ranks top 3 picks. |
+| `/trends` | `/trends` | Compares 30D & 90D momentum across `SOXX`, `XLK`, `ICLN`, `^CNXIT`, `^CNXPHARMA`, `^CNXAUTO`, `^NSEBANK`. |
+| `/ipo` | `/ipo` | Fetches NSE Mainboard IPOs (with DB cache & fallback) and scores QIB (`>10x`), Fresh Issue vs OFS, and P/E vs peers. |
+| `/rates` | `/rates` | Live `GOLDBEES.NS` & `SILVERBEES.NS`, Gold-API spot backup, top PSU Bank FD rates (RateScan), and quarterly-compounded 1Y/3Y RD returns. |
+| `/allocate <amt> <risk>` | `/allocate 100000 moderate` | Splits capital across Equities, Gold/Silver ETFs, and FD/RD/RBI Bonds (`low`/`moderate`/`high`) + PNG Donut Chart. |
+| `/buy <sym> <qty> <price> [date]` | `/buy INFY.NS 20 1520 2024-06-10` | Logs holding to `portfolio_holdings` in PostgreSQL for tracking & tax estimation. |
+| `/portfolio` | `/portfolio` | Lists all active holdings, live CMP, unrealized P&L, and holding period in days. |
+| `/tax <sym_or_params>` | `/tax INFY.NS` or `/tax 1500 2100 50 400 equity` | Computes post-Budget 2024 Indian STCG/LTCG tax (Equity 20% / 12.5% > ₹1.25L, Gold ETF, FD/RD + ₹40k TDS warning). |
+| **Daily 09:00 AM IST Job** | Automated (`APScheduler`) | Sends Mon–Fri morning briefing with market cues, Gold/Silver ETFs, and portfolio stop-loss/target alerts. |
+
+---
+
+## Project Structure
+
+```text
+arattai-wealth-bot/
+├── app/
+│   ├── __init__.py
+│   ├── main.py              # FastAPI app, /webhook, /health, 09:00 IST APScheduler
+│   ├── config.py            # Environment settings & cache TTL constants
+│   ├── database.py          # SQLAlchemy models (PortfolioHolding, ApiCache) + TTL caching
+│   ├── handlers.py          # Telegram CommandHandlers + @authorized_only security
+│   └── services/
+│       ├── __init__.py
+│       ├── market_data.py   # yfinance, Finnhub, Gold/Silver, RateScan FDs, RD math
+│       ├── quant_engine.py  # Indicators, Ridge 15D forecast, signals, screener, trends
+│       ├── ipo_service.py   # NSE IPO fetcher with headers, caching & QIB/OFS/PE scoring
+│       ├── tax_engine.py    # Post-Budget 2024 Indian capital gains & FD tax engine
+│       └── charts.py        # Headless Agg dark-mode PNG generators in io.BytesIO()
+├── tests/
+├── requirements.txt
+├── render.yaml
+└── README.md
+```
+
+---
+
+## Step-by-Step 24/7 Free-Tier Deployment Guide
+
+### 1. Telegram Bot Setup (`@BotFather` & User ID)
+1. Open Telegram and message **`@BotFather`**.
+2. Run `/newbot`, choose a name (e.g., `Arth-AI Wealth Bot`) and a username ending in `bot`.
+3. Copy the **HTTP API Token** (`TELEGRAM_BOT_TOKEN`).
+4. Message **`@userinfobot`** on Telegram to get your numeric `Id` (`ALLOWED_TELEGRAM_USER_ID`).
+   - Only this numeric user ID is allowed to interact with your bot.
+
+### 2. Neon PostgreSQL Setup (Free Cloud DB)
+1. Sign up at [neon.tech](https://neon.tech) and create a free project (recommended region: **Singapore / ap-southeast-1** to stay close to India & Render Singapore).
+2. From the Neon Dashboard, copy the **Connection String** (PostgreSQL URL ending with `?sslmode=require`).
+3. Save this as `DATABASE_URL`. Tables (`portfolio_holdings` and `api_cache`) are created automatically on startup.
+
+### 3. Finnhub API Key (Free Tier)
+1. Register at [finnhub.io](https://finnhub.io).
+2. Copy your free API key (`60 calls/min`) as `FINNHUB_API_KEY`.
+
+### 4. Render Deployment (Free Web Service)
+1. Push this repository (`arattai-wealth-bot`) to GitHub.
+2. In the [Render Dashboard](https://dashboard.render.com):
+   - Choose **New + → Blueprint** and select your repo (`render.yaml` is pre-configured), **or** create a **New Web Service** manually:
+     - **Build Command:** `pip install --no-cache-dir -r requirements.txt`
+     - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+     - **Health Check Path:** `/health`
+3. Set the Environment Variables in Render:
+   - `TELEGRAM_BOT_TOKEN`: Your BotFather token
+   - `ALLOWED_TELEGRAM_USER_ID`: Your numeric Telegram ID
+   - `DATABASE_URL`: Your Neon PostgreSQL connection string
+   - `FINNHUB_API_KEY`: Your Finnhub free-tier key
+   - `WEBHOOK_URL`: Your Render public URL (e.g., `https://arth-ai-wealth-bot.onrender.com`)
+4. Deploy! On startup, `app.main` automatically registers the Telegram webhook at `<WEBHOOK_URL>/webhook`.
+
+### 5. UptimeRobot 24/7 Keep-Alive
+Render's free web service spins down after 15 minutes of inactivity. Prevent spin-downs:
+1. Create a free account at [uptimerobot.com](https://uptimerobot.com).
+2. Click **+ Add New Monitor**:
+   - **Monitor Type:** `HTTP(s)`
+   - **URL:** `https://<your-render-service>.onrender.com/health`
+   - **Monitoring Interval:** `5 minutes`
+3. Save! Your bot and `09:00 AM IST` APScheduler job will stay awake 24/7.
+
+---
+
+## Local Development & Verification
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+
+# Run unit & integration tests
+pytest -v
+
+# Start FastAPI server locally
+uvicorn app.main:app --reload --port 8000
+```
