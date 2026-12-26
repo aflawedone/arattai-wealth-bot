@@ -576,10 +576,9 @@ MAJOR_BENCHMARK_INDICES: list[tuple[str, str]] = [
 
 
 def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -> list[dict[str, Any]]:
-    """Filter, rank (benchmark indices when queried, NSE first, then US, then BSE), and deduplicate .BO/.NS."""
+    """Filter and rank quotes (benchmark indices, NSE .NS, US equities, BSE .BO)."""
     allowed_types = {"EQUITY", "ETF", "INDEX"}
     filtered: list[dict[str, Any]] = []
-    nse_bases: set[str] = set()
 
     for q in raw_quotes:
         if not isinstance(q, dict):
@@ -591,8 +590,6 @@ def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -
             continue
         if sym.startswith("0P"):
             continue
-        if sym.endswith(".NS"):
-            nse_bases.add(sym[:-3])
         filtered.append(q)
 
     def _priority(item: dict[str, Any]) -> tuple[int, float]:
@@ -617,8 +614,6 @@ def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -
     for item in filtered:
         sym = str(item.get("symbol") or "").strip().upper()
         if sym in seen_syms:
-            continue
-        if sym.endswith(".BO") and sym[:-3] in nse_bases:
             continue
         seen_syms.add(sym)
         name = str(item.get("longname") or item.get("shortname") or sym).strip()
@@ -795,24 +790,102 @@ def fetch_major_indices() -> list[dict[str, Any]]:
     return results
 
 
-def search_and_compare_companies(query: str, limit: int = 4) -> dict[str, Any]:
-    """Search companies matching `query` and fetch growth/loss & past-day vs today comparisons."""
-    candidates, search_src = search_companies(query, limit=limit)
-    comparisons: list[dict[str, Any]] = []
+def get_exchange_twin_symbol(symbol: str) -> Optional[str]:
+    """Return the paired NSE/BSE symbol (.NS <-> .BO) for Indian stocks."""
+    upper = (symbol or "").strip().upper()
+    if upper.endswith(".NS"):
+        return f"{upper[:-3]}.BO"
+    if upper.endswith(".BO"):
+        return f"{upper[:-3]}.NS"
+    return None
+
+
+def _base_equity_key(symbol: str) -> str:
+    upper = (symbol or "").strip().upper()
+    if upper.endswith((".NS", ".BO")):
+        return upper[:-3]
+    return upper
+
+
+def _safe_quote_comparison(symbol: str, display_name: Optional[str] = None) -> Optional[dict[str, Any]]:
+    try:
+        return fetch_company_quote_comparison(symbol, display_name=display_name)
+    except Exception as exc:
+        logger.debug("Skipping quote comparison for %s: %s", symbol, exc)
+        return None
+
+
+def fetch_company_with_exchange_twin(symbol: str) -> dict[str, Any]:
+    """Fetch quote comparison for `symbol` along with its paired NSE/BSE twin when available."""
+    primary = fetch_company_quote_comparison(symbol)
+    twin_sym = get_exchange_twin_symbol(primary["symbol"])
+    twin_comp = _safe_quote_comparison(twin_sym, display_name=primary.get("name")) if twin_sym else None
+    return {
+        "primary": primary,
+        "exchange_twin": twin_comp,
+    }
+
+
+def search_and_compare_companies(query: str, limit: int = 3) -> dict[str, Any]:
+    """Search companies matching `query` and pair both NSE (.NS) and BSE (.BO) data automatically."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    candidates, search_src = search_companies(query, limit=max(6, limit * 2))
+
+    # Group by company base so primary + other distinct companies each get their NSE/BSE twin
+    distinct_items: list[dict[str, Any]] = []
+    seen_bases: set[str] = set()
     for item in candidates:
-        try:
-            comp = fetch_company_quote_comparison(item["symbol"], display_name=item.get("name"))
+        base = _base_equity_key(item["symbol"])
+        if base in seen_bases:
+            continue
+        seen_bases.add(base)
+        distinct_items.append(item)
+        if len(distinct_items) >= limit:
+            break
+
+    symbols_to_fetch: list[tuple[str, Optional[str]]] = []
+    for item in distinct_items:
+        sym = item["symbol"]
+        name = item.get("name")
+        symbols_to_fetch.append((sym, name))
+        twin_sym = get_exchange_twin_symbol(sym)
+        if twin_sym:
+            symbols_to_fetch.append((twin_sym, name))
+
+    fetched_map: dict[str, Optional[dict[str, Any]]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        future_map = {
+            pool.submit(_safe_quote_comparison, sym, name): sym
+            for sym, name in symbols_to_fetch
+        }
+        for future, sym in future_map.items():
+            fetched_map[sym] = future.result()
+
+    comparisons: list[dict[str, Any]] = []
+    for item in distinct_items:
+        sym = item["symbol"]
+        comp = fetched_map.get(sym)
+        twin_sym = get_exchange_twin_symbol(sym)
+        twin_comp = fetched_map.get(twin_sym) if twin_sym else None
+
+        if comp is None and twin_comp is not None:
+            comp = twin_comp
+            twin_comp = None
+
+        if comp is not None:
             comp["exchange"] = item.get("exchange", "")
+            comp["exchange_twin"] = twin_comp
             comparisons.append(comp)
-        except Exception as exc:
-            logger.debug("Skipping quote comparison for %s: %s", item.get("symbol"), exc)
 
     if not comparisons:
         raise ValueError(f"Could not load market prices for '{query}'.")
 
+    primary = comparisons[0]
     return {
         "query": query.strip(),
-        "primary": comparisons[0],
+        "primary": primary,
+        "exchange_twin": primary.get("exchange_twin"),
         "matches": comparisons,
         "search_source": search_src,
     }

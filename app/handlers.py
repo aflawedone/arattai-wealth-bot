@@ -41,6 +41,7 @@ from app.services.market_data import (
     calculate_rd_maturity,
     currency_symbol_for_ticker,
     fetch_company_quote_comparison,
+    fetch_company_with_exchange_twin,
     fetch_gold_silver_rates,
     fetch_live_price,
     fetch_major_indices,
@@ -1197,16 +1198,29 @@ def _search_usage_text() -> str:
     return (
         "<b>🔎 Company Search &amp; Past Day vs Today Comparison</b>\n\n"
         "<b>How to use:</b>\n"
-        "• By company name: <code>/search Tata</code> or <code>/search Reliance</code>\n"
-        "• By ticker: <code>/search INFY.NS</code> or <code>/search NVDA</code>\n\n"
-        "<i>Shows exact points in Growth/Loss and Today vs Past Day rise/fall comparison.\n"
+        "• By company name (shows <b>both NSE &amp; BSE</b>): <code>/search Reliance</code> or <code>/search Tata</code>\n"
+        "• By ticker or index: <code>/search INFY.NS</code>, <code>/search BSE Sensex</code>, <code>/search Nasdaq</code>\n\n"
+        "<i>Shows exact points in Growth/Loss, NSE vs BSE prices, and Today vs Past Day rise/fall.\n"
         "Tap a popular company below or reply directly with any company name:</i>"
+    )
+
+
+def _format_exchange_line(entry: dict[str, Any]) -> str:
+    esym = entry["symbol"]
+    exch_tag = "NSE" if esym.endswith(".NS") else ("BSE" if esym.endswith(".BO") else "Quote")
+    pts = entry["points_change"]
+    pct = entry["pct_change"]
+    icon = "🟢" if pts > 0 else ("🔴" if pts < 0 else "⚪")
+    return (
+        f"• <b>{exch_tag} (<code>{_esc(esym)}</code>):</b> {_esc(format_price(entry['today_close'], esym))} "
+        f"({icon} {pts:+,.2f} pts / {pct:+.2f}% | Prev: {_esc(format_price(entry['prev_close'], esym))})"
     )
 
 
 def _format_company_comparison_message(
     comp: dict[str, Any],
     other_matches: Optional[list[dict[str, Any]]] = None,
+    exchange_twin: Optional[dict[str, Any]] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     sym = comp["symbol"]
     pts = comp["points_change"]
@@ -1239,18 +1253,45 @@ def _format_company_comparison_message(
     lines.append(f"\n<b>Past Day vs Today:</b> {_esc(comp['comparison_summary'])}")
 
     extra_buttons: list[list[InlineKeyboardButton]] = []
+    if exchange_twin is not None:
+        lines.append("\n<b>NSE vs BSE Comparison:</b>")
+        pair = [comp, exchange_twin] if sym.endswith(".NS") else [exchange_twin, comp]
+        for entry in pair:
+            lines.append(_format_exchange_line(entry))
+        twin_sym = exchange_twin["symbol"]
+        twin_exch = "BSE" if twin_sym.endswith(".BO") else "NSE"
+        extra_buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"📊 Full {twin_exch} Details ({twin_sym[:14]})",
+                    callback_data=f"view:search:{twin_sym[:24]}",
+                )
+            ]
+        )
+
     if other_matches:
-        lines.append("\n<b>Other Matching Results (tap below to compare):</b>")
+        lines.append("\n<b>Other Matching Companies (tap below to compare):</b>")
         match_row: list[InlineKeyboardButton] = []
         for m in other_matches[:3]:
             m_sym = m["symbol"]
             m_pts = m["points_change"]
             m_pct = m["pct_change"]
             m_icon = "🟢" if m_pts > 0 else ("🔴" if m_pts < 0 else "⚪")
-            lines.append(
-                f"• {m_icon} <b>{_esc(m_sym)}</b> ({_esc(m['name'][:24])}): "
-                f"{_esc(format_price(m['today_close'], m_sym))} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)"
-            )
+            m_twin = m.get("exchange_twin")
+            if m_twin is not None:
+                t_sym = m_twin["symbol"]
+                t_pts = m_twin["points_change"]
+                t_pct = m_twin["pct_change"]
+                lines.append(
+                    f"• {m_icon} <b>{_esc(m['name'][:28])}</b>\n"
+                    f"   NSE <code>{_esc(m_sym)}</code>: {_esc(format_price(m['today_close'], m_sym))} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)\n"
+                    f"   BSE <code>{_esc(t_sym)}</code>: {_esc(format_price(m_twin['today_close'], t_sym))} ({t_pts:+,.2f} pts / {t_pct:+.2f}%)"
+                )
+            else:
+                lines.append(
+                    f"• {m_icon} <b>{_esc(m_sym)}</b> ({_esc(m['name'][:24])}): "
+                    f"{_esc(format_price(m['today_close'], m_sym))} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)"
+                )
             match_row.append(
                 InlineKeyboardButton(
                     f"{m_sym[:16]} ({m_pts:+.1f})",
@@ -1334,20 +1375,21 @@ async def indices_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def _execute_search(target_msg: Message, query: str) -> None:
     status_msg = await target_msg.reply_text(
-        f"🔎 Searching companies matching <b>{_esc(query)}</b>...",
+        f"🔎 Searching NSE &amp; BSE quotes matching <b>{_esc(query)}</b>...",
         parse_mode=ParseMode.HTML,
     )
     try:
-        data = await asyncio.to_thread(search_and_compare_companies, query, 4)
+        data = await asyncio.to_thread(search_and_compare_companies, query, 3)
         primary = data["primary"]
+        exchange_twin = data.get("exchange_twin")
         others = data["matches"][1:]
-        text, markup = _format_company_comparison_message(primary, others)
+        text, markup = _format_company_comparison_message(primary, others, exchange_twin=exchange_twin)
         await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
     except Exception as exc:
         logger.exception("/search failed for %s", query)
         await status_msg.edit_text(
             f"❌ Could not find quotes for <b>{_esc(query)}</b>: {_esc(exc)}\n\n"
-            "Try e.g. <code>/search Tata</code>, <code>/search BSE Sensex</code>, or <code>/search Nasdaq</code>",
+            "Try e.g. <code>/search Reliance</code>, <code>/search Tata</code>, or <code>/search BSE Sensex</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=_search_help_markup(),
         )
@@ -1355,12 +1397,16 @@ async def _execute_search(target_msg: Message, query: str) -> None:
 
 async def _execute_view_symbol(target_msg: Message, symbol: str) -> None:
     status_msg = await target_msg.reply_text(
-        f"📊 Loading Past Day vs Today comparison for <b>{_esc(symbol.upper())}</b>...",
+        f"📊 Loading NSE &amp; BSE comparison for <b>{_esc(symbol.upper())}</b>...",
         parse_mode=ParseMode.HTML,
     )
     try:
-        comp = await asyncio.to_thread(fetch_company_quote_comparison, symbol)
-        text, markup = _format_company_comparison_message(comp, None)
+        bundle = await asyncio.to_thread(fetch_company_with_exchange_twin, symbol)
+        text, markup = _format_company_comparison_message(
+            bundle["primary"],
+            None,
+            exchange_twin=bundle.get("exchange_twin"),
+        )
         await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
     except Exception as exc:
         logger.exception("view:search failed for %s", symbol)

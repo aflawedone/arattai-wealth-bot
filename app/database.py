@@ -94,7 +94,7 @@ def _create_db_engine(database_url: str) -> Engine:
     if database_url.startswith("sqlite"):
         return create_engine(
             database_url,
-            connect_args={"check_same_thread": False},
+            connect_args={"check_same_thread": False, "timeout": 15},
             future=True,
         )
     return create_engine(

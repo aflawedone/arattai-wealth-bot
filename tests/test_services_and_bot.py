@@ -459,7 +459,7 @@ def test_interactive_menu_examples_and_callbacks(isolated_db, authorized_user, m
 def test_company_search_and_past_day_vs_today_comparison(isolated_db, authorized_user, monkeypatch):
     from app.services import market_data
 
-    # 1. Ranking & deduplication prefers .NS over duplicate .BO and filters non-equities
+    # 1. Ranking preserves both .NS and .BO (NSE ranked first) and filters non-equities
     raw_quotes = [
         {"symbol": "TCS.BO", "shortname": "TCS BSE", "quoteType": "EQUITY", "exchange": "BSE", "score": 25000},
         {"symbol": "TCS.NS", "shortname": "TCS NSE", "quoteType": "EQUITY", "exchange": "NSI", "score": 20000},
@@ -467,7 +467,7 @@ def test_company_search_and_past_day_vs_today_comparison(isolated_db, authorized
         {"symbol": "TATASTEEL.NS", "shortname": "Tata Steel", "quoteType": "EQUITY", "exchange": "NSI", "score": 19000},
     ]
     ranked = market_data._normalize_search_quotes(raw_quotes, limit=5)
-    assert [r["symbol"] for r in ranked] == ["TCS.NS", "TATASTEEL.NS"]
+    assert [r["symbol"] for r in ranked] == ["TCS.NS", "TATASTEEL.NS", "TCS.BO"]
 
     # 2. Past Day vs Today rise/fall comparison (Bullish Reversal: fell past day, rose today)
     dates = pd.bdate_range(end=datetime(2026, 12, 24), periods=7)
@@ -481,36 +481,53 @@ def test_company_search_and_past_day_vs_today_comparison(isolated_db, authorized
         },
         index=dates,
     )
-    monkeypatch.setattr(market_data, "fetch_stock_history", lambda sym, period="1mo": (df, "mock"))
+    df_bse = df.copy()
+    df_bse["Close"] = [100.5, 102.5, 104.5, 102.8, 99.8, 98.5, 107.2]
+
+    def _mock_hist(sym, period="1mo"):
+        return (df_bse if sym.endswith(".BO") else df), "mock"
+
+    monkeypatch.setattr(market_data, "fetch_stock_history", _mock_hist)
     comp = market_data.fetch_company_quote_comparison("TCS.NS", display_name="Tata Consultancy Services")
     assert comp["status"] == "Growth"
     assert comp["points_change"] == 9.0     # 108.0 - 99.0
     assert comp["prev_points_change"] == -1.0  # 99.0 - 100.0
     assert "Bullish Reversal" in comp["comparison_summary"]
 
-    # 3. /search handler with query and direct plain-text company search
+    # 3. search_and_compare_companies pairs NSE (.NS) and BSE (.BO) automatically
     monkeypatch.setattr(
-        handlers,
-        "search_and_compare_companies",
-        lambda q, limit=4: {
-            "query": q,
-            "primary": comp,
-            "matches": [comp],
-            "search_source": "live",
-        },
+        market_data,
+        "search_companies",
+        lambda q, limit=6: (
+            [
+                {"symbol": "RELIANCE.NS", "name": "Reliance Industries Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+                {"symbol": "RPOWER.NS", "name": "Reliance Power Limited", "exchange": "NSE", "quote_type": "EQUITY"},
+            ],
+            "mock",
+        ),
     )
+    paired = market_data.search_and_compare_companies("reliance", limit=3)
+    assert paired["primary"]["symbol"] == "RELIANCE.NS"
+    assert paired["exchange_twin"]["symbol"] == "RELIANCE.BO"
+    assert paired["matches"][1]["symbol"] == "RPOWER.NS"
+    assert paired["matches"][1]["exchange_twin"]["symbol"] == "RPOWER.BO"
+
+    # 4. /search handler renders both RELIANCE.NS and RELIANCE.BO + other matched NSE/BSE twins
+    monkeypatch.setattr(handlers, "search_and_compare_companies", lambda q, limit=3: paired)
     search_update, search_status = _make_update(authorized_user)
-    asyncio.run(handlers.search_command(search_update, SimpleNamespace(args=["Tata"], user_data={})))
+    asyncio.run(handlers.search_command(search_update, SimpleNamespace(args=["reliance"], user_data={})))
     search_text = search_status.edit_text.call_args.args[0]
-    assert "Growth: +9.00 pts" in search_text
-    assert "Past Day" in search_text and "Today" in search_text
+    assert "RELIANCE.NS" in search_text and "RELIANCE.BO" in search_text
+    assert "RPOWER.NS" in search_text and "RPOWER.BO" in search_text
+    assert "NSE vs BSE Comparison" in search_text
     assert "Bullish Reversal" in search_text
 
     # Plain text without prior command triggers company search directly
     plain_update, plain_status = _make_update(authorized_user)
-    plain_update.effective_message.text = "Tata"
+    plain_update.effective_message.text = "Reliance"
     asyncio.run(handlers.guided_text_handler(plain_update, SimpleNamespace(user_data={})))
-    assert "Growth: +9.00 pts" in plain_status.edit_text.call_args.args[0]
+    plain_text = plain_status.edit_text.call_args.args[0]
+    assert "RELIANCE.NS" in plain_text and "RELIANCE.BO" in plain_text
 
 
 def test_family_authorization_and_portfolio_isolation(isolated_db, authorized_user, monkeypatch):
