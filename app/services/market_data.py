@@ -66,13 +66,34 @@ def _probe_yfinance_has_data(symbol: str) -> bool:
         return False
 
 
+INDEX_ALIAS_MAP: dict[str, str] = {
+    "SENSEX": "^BSESN",
+    "BSESENSEX": "^BSESN",
+    "BSE": "^BSESN",
+    "NIFTY": "^NSEI",
+    "NIFTY50": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "NIFTYBANK": "^NSEBANK",
+    "NASDAQ": "^IXIC",
+    "IXIC": "^IXIC",
+    "NASDAQ100": "^NDX",
+    "NDX": "^NDX",
+    "SP500": "^GSPC",
+    "GSPC": "^GSPC",
+}
+
+
 def resolve_ticker(raw_symbol: str) -> str:
     """
-    Resolve user-supplied ticker symbol, auto-detecting .NS for Indian equities when no suffix is given.
+    Resolve user-supplied ticker symbol, auto-detecting .NS for Indian equities and ^ symbols for major indices.
     """
     sym = (raw_symbol or "").strip().upper()
     if not sym:
         raise ValueError("Ticker symbol cannot be empty.")
+
+    compact = sym.replace(" ", "").replace("-", "")
+    if compact in INDEX_ALIAS_MAP:
+        return INDEX_ALIAS_MAP[compact]
 
     if "." in sym or sym.startswith("^") or "=" in sym or "-" in sym:
         return sym
@@ -106,6 +127,13 @@ def currency_symbol_for_ticker(symbol: str) -> str:
     if upper.endswith(".NS") or upper.endswith(".BO") or upper.startswith("^CNX") or upper in {"^NSEI", "^NSEBANK", "^BSESN"}:
         return "Rs"
     return "$"
+
+
+def format_price(value: float, symbol: str) -> str:
+    """Format stock prices with currency or index values in points."""
+    if (symbol or "").strip().startswith("^"):
+        return f"{value:,.2f} pts"
+    return f"{currency_symbol_for_ticker(symbol)} {value:,.2f}"
 
 
 def fetch_stock_history(symbol: str, period: str = "1y") -> tuple[pd.DataFrame, str]:
@@ -504,6 +532,12 @@ def calculate_rd_maturity(
 
 
 POPULAR_COMPANY_FALLBACK: list[dict[str, str]] = [
+    {"symbol": "^BSESN", "name": "BSE Sensex (S&P BSE SENSEX)", "exchange": "BSE", "quote_type": "INDEX"},
+    {"symbol": "^NSEI", "name": "Nifty 50 (NSE)", "exchange": "NSE", "quote_type": "INDEX"},
+    {"symbol": "^NSEBANK", "name": "Nifty Bank (NSE)", "exchange": "NSE", "quote_type": "INDEX"},
+    {"symbol": "^IXIC", "name": "Nasdaq Composite", "exchange": "NASDAQ", "quote_type": "INDEX"},
+    {"symbol": "^NDX", "name": "Nasdaq-100 Index", "exchange": "NASDAQ", "quote_type": "INDEX"},
+    {"symbol": "^GSPC", "name": "S&P 500 Index", "exchange": "NYSE", "quote_type": "INDEX"},
     {"symbol": "TCS.NS", "name": "Tata Consultancy Services Limited", "exchange": "NSE", "quote_type": "EQUITY"},
     {"symbol": "TATASTEEL.NS", "name": "Tata Steel Limited", "exchange": "NSE", "quote_type": "EQUITY"},
     {"symbol": "TMPV.NS", "name": "Tata Motors Passenger Vehicles Limited", "exchange": "NSE", "quote_type": "EQUITY"},
@@ -532,9 +566,17 @@ POPULAR_COMPANY_FALLBACK: list[dict[str, str]] = [
     {"symbol": "SILVERBEES.NS", "name": "Nippon India Silver ETF", "exchange": "NSE", "quote_type": "ETF"},
 ]
 
+MAJOR_BENCHMARK_INDICES: list[tuple[str, str]] = [
+    ("^BSESN", "BSE Sensex"),
+    ("^NSEI", "Nifty 50"),
+    ("^IXIC", "Nasdaq Composite"),
+    ("^NDX", "Nasdaq-100"),
+    ("^GSPC", "S&P 500"),
+]
+
 
 def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -> list[dict[str, Any]]:
-    """Filter, rank (NSE first, then US, then BSE), and deduplicate .BO/.NS duplicates."""
+    """Filter, rank (benchmark indices when queried, NSE first, then US, then BSE), and deduplicate .BO/.NS."""
     allowed_types = {"EQUITY", "ETF", "INDEX"}
     filtered: list[dict[str, Any]] = []
     nse_bases: set[str] = set()
@@ -544,7 +586,10 @@ def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -
             continue
         qtype = str(q.get("quoteType") or "").upper()
         sym = str(q.get("symbol") or "").strip().upper()
-        if not sym or qtype not in allowed_types:
+        raw_name = q.get("longname") or q.get("shortname")
+        if not sym or qtype not in allowed_types or not raw_name:
+            continue
+        if sym.startswith("0P"):
             continue
         if sym.endswith(".NS"):
             nse_bases.add(sym[:-3])
@@ -552,15 +597,18 @@ def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -
 
     def _priority(item: dict[str, Any]) -> tuple[int, float]:
         sym = str(item.get("symbol") or "").upper()
+        qtype = str(item.get("quoteType") or "").upper()
         exch = str(item.get("exchange") or "").upper()
         score = float(item.get("score") or 0.0)
-        if sym.endswith(".NS"):
+        if qtype == "INDEX" and sym.startswith("^"):
             return (0, -score)
-        if exch in {"NMS", "NYQ", "NGM", "PCX", "ASE"} or ("." not in sym and not sym.startswith("^")):
+        if sym.endswith(".NS"):
             return (1, -score)
-        if sym.endswith(".BO"):
+        if exch in {"NMS", "NYQ", "NGM", "PCX", "ASE"} or ("." not in sym and not sym.startswith("^")):
             return (2, -score)
-        return (3, -score)
+        if sym.endswith(".BO"):
+            return (3, -score)
+        return (4, -score)
 
     filtered.sort(key=_priority)
 
@@ -589,7 +637,7 @@ def _normalize_search_quotes(raw_quotes: list[dict[str, Any]], limit: int = 5) -
 
 
 def search_companies(query: str, limit: int = 5) -> tuple[list[dict[str, Any]], str]:
-    """Search Indian & global companies by name or symbol via Yahoo Finance Search with DB cache & fallback."""
+    """Search Indian & global companies/indices by name or symbol via Yahoo Finance Search with DB cache & fallback."""
     cleaned = (query or "").strip()
     if not cleaned:
         raise ValueError("Search query cannot be empty.")
@@ -611,7 +659,6 @@ def search_companies(query: str, limit: int = 5) -> tuple[list[dict[str, Any]], 
         ]
         if hits:
             return hits[:limit]
-        # Last-resort single-ticker resolution
         sym = resolve_ticker(cleaned) if " " not in cleaned else f"{cleaned.upper()}.NS"
         return [{"symbol": sym, "name": sym, "exchange": "NSE", "quote_type": "EQUITY"}]
 
@@ -709,6 +756,7 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
         "symbol": norm_sym,
         "name": name,
         "currency": currency_symbol_for_ticker(norm_sym),
+        "is_index": norm_sym.startswith("^"),
         "status": status,
         "today_date": today_date,
         "today_open": today_open,
@@ -733,6 +781,18 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
         "comparison_summary": comparison_summary,
         "cache_source": src,
     }
+
+
+def fetch_major_indices() -> list[dict[str, Any]]:
+    """Fetch points growth/loss & past-day vs today comparison for BSE Sensex, Nifty 50, Nasdaq, and S&P 500."""
+    results: list[dict[str, Any]] = []
+    for symbol, label in MAJOR_BENCHMARK_INDICES:
+        try:
+            comp = fetch_company_quote_comparison(symbol, display_name=label)
+            results.append(comp)
+        except Exception as exc:
+            logger.warning("Index fetch failed for %s: %s", symbol, exc)
+    return results
 
 
 def search_and_compare_companies(query: str, limit: int = 4) -> dict[str, Any]:

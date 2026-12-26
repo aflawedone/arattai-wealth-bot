@@ -43,7 +43,9 @@ from app.services.market_data import (
     fetch_company_quote_comparison,
     fetch_gold_silver_rates,
     fetch_live_price,
+    fetch_major_indices,
     fetch_psu_fd_rates,
+    format_price,
     resolve_ticker,
     search_and_compare_companies,
 )
@@ -91,22 +93,25 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("🔎 Search Company", callback_data="prompt:search"),
+                InlineKeyboardButton("📊 Sensex & Nasdaq", callback_data="cmd:indices"),
+            ],
+            [
                 InlineKeyboardButton("🔮 Predict Stock", callback_data="prompt:predict"),
-            ],
-            [
                 InlineKeyboardButton("🔍 Screen Sector", callback_data="prompt:screen"),
+            ],
+            [
                 InlineKeyboardButton("📈 Macro Trends", callback_data="cmd:trends"),
-            ],
-            [
                 InlineKeyboardButton("🏦 Active IPOs", callback_data="cmd:ipo"),
-                InlineKeyboardButton("🪙 Gold / FD / RD", callback_data="cmd:rates"),
             ],
             [
+                InlineKeyboardButton("🪙 Gold / FD / RD", callback_data="cmd:rates"),
                 InlineKeyboardButton("🥧 Capital Split", callback_data="prompt:allocate"),
-                InlineKeyboardButton("💼 My Portfolio", callback_data="cmd:portfolio"),
             ],
             [
                 InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
+                InlineKeyboardButton("💼 My Portfolio", callback_data="cmd:portfolio"),
+            ],
+            [
                 InlineKeyboardButton("🧾 Tax Calculator", callback_data="prompt:tax"),
             ],
         ]
@@ -123,14 +128,14 @@ def _search_help_markup() -> InlineKeyboardMarkup:
     return _back_to_menu_keyboard(
         [
             [
+                InlineKeyboardButton("BSE Sensex", callback_data="run:search:BSE Sensex"),
+                InlineKeyboardButton("Nasdaq", callback_data="run:search:Nasdaq"),
                 InlineKeyboardButton("Tata", callback_data="run:search:Tata"),
-                InlineKeyboardButton("Reliance", callback_data="run:search:Reliance"),
-                InlineKeyboardButton("Infosys", callback_data="run:search:Infosys"),
             ],
             [
-                InlineKeyboardButton("HDFC", callback_data="run:search:HDFC"),
+                InlineKeyboardButton("Reliance", callback_data="run:search:Reliance"),
+                InlineKeyboardButton("Infosys", callback_data="run:search:Infosys"),
                 InlineKeyboardButton("Nvidia", callback_data="run:search:Nvidia"),
-                InlineKeyboardButton("Apple", callback_data="run:search:Apple"),
             ],
         ]
     )
@@ -140,14 +145,14 @@ def _predict_help_markup() -> InlineKeyboardMarkup:
     return _back_to_menu_keyboard(
         [
             [
+                InlineKeyboardButton("BSE Sensex", callback_data="run:predict:^BSESN"),
+                InlineKeyboardButton("Nasdaq", callback_data="run:predict:^IXIC"),
                 InlineKeyboardButton("TCS.NS", callback_data="run:predict:TCS.NS"),
-                InlineKeyboardButton("INFY.NS", callback_data="run:predict:INFY.NS"),
-                InlineKeyboardButton("RELIANCE.NS", callback_data="run:predict:RELIANCE.NS"),
             ],
             [
-                InlineKeyboardButton("HDFCBANK.NS", callback_data="run:predict:HDFCBANK.NS"),
+                InlineKeyboardButton("INFY.NS", callback_data="run:predict:INFY.NS"),
+                InlineKeyboardButton("RELIANCE.NS", callback_data="run:predict:RELIANCE.NS"),
                 InlineKeyboardButton("NVDA", callback_data="run:predict:NVDA"),
-                InlineKeyboardButton("AAPL", callback_data="run:predict:AAPL"),
             ],
         ]
     )
@@ -271,7 +276,8 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], i
             "👇 <b>Tap a button below</b> or copy/tap any example:",
             "",
             "• <b>Search Company &amp; Day Compare</b> → /search",
-            "   Ex: <code>/search Tata</code> or <code>/search Reliance</code>",
+            "   Ex: <code>/search Tata</code> or <code>/search BSE Sensex</code>",
+            "• <b>BSE Sensex &amp; Nasdaq Live</b> → /indices",
             "• <b>Stock Forecast &amp; Chart</b> → /predict",
             "   Ex: <code>/predict TCS</code> or <code>/predict NVDA</code>",
             "• <b>Fundamental Screener</b> → /screen",
@@ -1202,22 +1208,22 @@ def _format_company_comparison_message(
     comp: dict[str, Any],
     other_matches: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    cur = _esc(comp.get("currency", "Rs"))
+    sym = comp["symbol"]
     pts = comp["points_change"]
     pct = comp["pct_change"]
     status_icon = "🟢" if pts > 0 else ("🔴" if pts < 0 else "⚪")
     status_label = "Growth" if pts > 0 else ("Loss" if pts < 0 else "Flat")
 
     lines = [
-        f"<b>{_esc(comp['name'])} ({_esc(comp['symbol'])})</b>",
+        f"<b>{_esc(comp['name'])} ({_esc(sym)})</b>",
         f"{status_icon} <b>{status_label}: {pts:+,.2f} pts ({pct:+.2f}%)</b> vs Past Day Close\n",
         f"<b>Today ({_esc(comp['today_date'])}):</b>",
-        f"• Price (CMP): <b>{cur} {comp['today_close']:,.2f}</b>  |  Open: {cur} {comp['today_open']:,.2f}",
-        f"• Day Range: {cur} {comp['today_low']:,.2f} – {cur} {comp['today_high']:,.2f}",
+        f"• Price (CMP): <b>{_esc(format_price(comp['today_close'], sym))}</b>  |  Open: {_esc(format_price(comp['today_open'], sym))}",
+        f"• Day Range: {_esc(format_price(comp['today_low'], sym))} – {_esc(format_price(comp['today_high'], sym))}",
         f"• Gap Open: {comp['gap_points']:+,.2f} pts ({comp['gap_pct']:+.2f}%)  |  Intraday: {comp['intraday_points']:+,.2f} pts ({comp['intraday_pct']:+.2f}%)\n",
         f"<b>Past Day ({_esc(comp['prev_date'])}):</b>",
-        f"• Prev Close: {cur} {comp['prev_close']:,.2f}  |  Open: {cur} {comp['prev_open']:,.2f}",
-        f"• Prev Range: {cur} {comp['prev_low']:,.2f} – {cur} {comp['prev_high']:,.2f}",
+        f"• Prev Close: {_esc(format_price(comp['prev_close'], sym))}  |  Open: {_esc(format_price(comp['prev_open'], sym))}",
+        f"• Prev Range: {_esc(format_price(comp['prev_low'], sym))} – {_esc(format_price(comp['prev_high'], sym))}",
     ]
     if comp.get("prev_points_change") is not None:
         p_pts = comp["prev_points_change"]
@@ -1234,27 +1240,27 @@ def _format_company_comparison_message(
 
     extra_buttons: list[list[InlineKeyboardButton]] = []
     if other_matches:
-        lines.append("\n<b>Other Matching Companies (tap below to compare):</b>")
+        lines.append("\n<b>Other Matching Results (tap below to compare):</b>")
         match_row: list[InlineKeyboardButton] = []
         for m in other_matches[:3]:
-            m_cur = _esc(m.get("currency", "Rs"))
+            m_sym = m["symbol"]
             m_pts = m["points_change"]
             m_pct = m["pct_change"]
             m_icon = "🟢" if m_pts > 0 else ("🔴" if m_pts < 0 else "⚪")
             lines.append(
-                f"• {m_icon} <b>{_esc(m['symbol'])}</b> ({_esc(m['name'][:24])}): "
-                f"{m_cur} {m['today_close']:,.2f} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)"
+                f"• {m_icon} <b>{_esc(m_sym)}</b> ({_esc(m['name'][:24])}): "
+                f"{_esc(format_price(m['today_close'], m_sym))} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)"
             )
             match_row.append(
                 InlineKeyboardButton(
-                    f"{m['symbol'][:16]} ({m_pts:+.1f})",
-                    callback_data=f"view:search:{m['symbol'][:24]}",
+                    f"{m_sym[:16]} ({m_pts:+.1f})",
+                    callback_data=f"view:search:{m_sym[:24]}",
                 )
             )
         if match_row:
             extra_buttons.append(match_row)
 
-    safe_sym = comp["symbol"][:24]
+    safe_sym = sym[:24]
     extra_buttons.append(
         [
             InlineKeyboardButton(f"🔮 Forecast {safe_sym[:14]}", callback_data=f"run:predict:{safe_sym}"),
@@ -1264,6 +1270,66 @@ def _format_company_comparison_message(
     extra_buttons.append([InlineKeyboardButton("🔎 Search Another", callback_data="prompt:search")])
 
     return "\n".join(lines), _back_to_menu_keyboard(extra_buttons)
+
+
+async def _execute_indices(target_msg: Message) -> None:
+    status_msg = await target_msg.reply_text("📊 Fetching BSE Sensex, Nifty 50 &amp; Nasdaq data...", parse_mode=ParseMode.HTML)
+    try:
+        indices = await asyncio.to_thread(fetch_major_indices)
+        if not indices:
+            await status_msg.edit_text(
+                "❌ Unable to fetch market indices right now.",
+                reply_markup=_back_to_menu_keyboard(),
+            )
+            return
+
+        lines = ["<b>📊 Major Indices — BSE Sensex &amp; Nasdaq</b>\n"]
+        for item in indices:
+            pts = item["points_change"]
+            pct = item["pct_change"]
+            icon = "🟢" if pts > 0 else ("🔴" if pts < 0 else "⚪")
+            p_pts = item.get("prev_points_change")
+            p_str = f"  |  Past Day: {p_pts:+,.2f} ({item['prev_pct_change']:+.2f}%)" if p_pts is not None else ""
+            w_pts = item.get("week_points_change")
+            w_str = f"  |  5D: {w_pts:+,.2f} ({item['week_pct_change']:+.2f}%)" if w_pts is not None else ""
+            lines.append(
+                f"{icon} <b>{_esc(item['name'])}</b> (<code>{_esc(item['symbol'])}</code>)\n"
+                f"   Latest ({_esc(item['today_date'])}): <b>{item['today_close']:,.2f} pts</b>  |  "
+                f"<b>{pts:+,.2f} pts ({pct:+.2f}%)</b>\n"
+                f"   Prev Close: {item['prev_close']:,.2f}{p_str}{w_str}\n"
+                f"   <i>{_esc(item['comparison_summary'])}</i>"
+            )
+
+        buttons = [
+            [
+                InlineKeyboardButton("📊 Sensex Detail", callback_data="view:search:^BSESN"),
+                InlineKeyboardButton("📊 Nasdaq Detail", callback_data="view:search:^IXIC"),
+            ],
+            [
+                InlineKeyboardButton("🔮 Predict Sensex", callback_data="run:predict:^BSESN"),
+                InlineKeyboardButton("🔮 Predict Nasdaq", callback_data="run:predict:^IXIC"),
+            ],
+            [InlineKeyboardButton("🔄 Refresh Indices", callback_data="cmd:indices")],
+        ]
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(buttons),
+        )
+    except Exception as exc:
+        logger.exception("/indices failed")
+        await status_msg.edit_text(
+            f"❌ Failed to load indices: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(),
+        )
+
+
+@authorized_only
+async def indices_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /indices, /sensex, /nasdaq: live BSE Sensex, Nifty 50, Nasdaq & S&P 500 comparison."""
+    _set_awaiting(context, None)
+    await _execute_indices(update.effective_message)
 
 
 async def _execute_search(target_msg: Message, query: str) -> None:
@@ -1281,7 +1347,7 @@ async def _execute_search(target_msg: Message, query: str) -> None:
         logger.exception("/search failed for %s", query)
         await status_msg.edit_text(
             f"❌ Could not find quotes for <b>{_esc(query)}</b>: {_esc(exc)}\n\n"
-            "Try e.g. <code>/search Tata</code>, <code>/search Reliance</code>, or <code>/search NVDA</code>",
+            "Try e.g. <code>/search Tata</code>, <code>/search BSE Sensex</code>, or <code>/search Nasdaq</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=_search_help_markup(),
         )
@@ -1344,6 +1410,11 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             parse_mode=ParseMode.HTML,
             reply_markup=_main_menu_keyboard(),
         )
+        return
+
+    if data == "cmd:indices":
+        _set_awaiting(context, None)
+        await _execute_indices(target_msg)
         return
 
     if data == "cmd:trends":
@@ -1523,6 +1594,9 @@ def register_handlers(application: Application) -> None:
     """Attach all CommandHandlers, inline button CallbackQueryHandler, and guided text handler."""
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
+    application.add_handler(CommandHandler("indices", indices_command))
+    application.add_handler(CommandHandler("sensex", indices_command))
+    application.add_handler(CommandHandler("nasdaq", indices_command))
     application.add_handler(CommandHandler("search", search_command))
     application.add_handler(CommandHandler("find", search_command))
     application.add_handler(CommandHandler("predict", predict_command))

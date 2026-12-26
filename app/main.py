@@ -38,6 +38,7 @@ DEFAULT_TARGET_PCT = 15.0
 
 BOT_COMMANDS = [
     BotCommand("start", "Open interactive menu & command guide"),
+    BotCommand("indices", "Live BSE Sensex, Nifty 50 & Nasdaq points/comparison"),
     BotCommand("search", "Search company, points growth/loss & day comparison"),
     BotCommand("predict", "Forecast & dark-mode chart (e.g. /predict TCS)"),
     BotCommand("screen", "Top 3 sector stocks (e.g. /screen IT)"),

@@ -572,3 +572,65 @@ def test_family_authorization_and_portfolio_isolation(isolated_db, authorized_us
     revoke_update, _ = _make_update(authorized_user)
     asyncio.run(handlers.revoke_command(revoke_update, SimpleNamespace(args=[str(sister_id)])))
     assert database.is_user_authorized(sister_id) is False
+
+
+def test_sensex_and_nasdaq_indices_and_search(isolated_db, authorized_user, monkeypatch):
+    from app.services import market_data
+
+    # Index aliases resolve without probing network
+    assert market_data.resolve_ticker("Sensex") == "^BSESN"
+    assert market_data.resolve_ticker("BSE Sensex") == "^BSESN"
+    assert market_data.resolve_ticker("Nasdaq") == "^IXIC"
+    assert market_data.format_price(82179.2, "^BSESN") == "82,179.20 pts"
+    assert market_data.format_price(25187.15, "^IXIC") == "25,187.15 pts"
+
+    # Benchmark index outranks unnamed/MF search noise
+    sensex_quotes = [
+        {"symbol": "0P00001G5J.BO", "shortname": "0P00001G5J.BO", "quoteType": "INDEX", "score": 21000},
+        {"symbol": "^BSESN", "shortname": "S&P BSE SENSEX", "quoteType": "INDEX", "score": 20000},
+        {"symbol": "SENSEXBEES.BO", "shortname": "NIPPON INDIA ETF SENSEX", "quoteType": "EQUITY", "score": 19000},
+    ]
+    nasdaq_quotes = [
+        {"symbol": "QNDP", "shortname": None, "quoteType": "EQUITY", "score": 25000},
+        {"symbol": "^IXIC", "shortname": "NASDAQ Composite", "quoteType": "INDEX", "score": 20000},
+    ]
+    assert market_data._normalize_search_quotes(sensex_quotes, limit=3)[0]["symbol"] == "^BSESN"
+    assert market_data._normalize_search_quotes(nasdaq_quotes, limit=3)[0]["symbol"] == "^IXIC"
+
+    # /indices handler formats BSE Sensex & Nasdaq cleanly
+    sample_indices = [
+        {
+            "symbol": "^BSESN",
+            "name": "BSE Sensex",
+            "today_date": "2026-12-24",
+            "today_close": 82179.2,
+            "prev_close": 82965.33,
+            "points_change": -786.13,
+            "pct_change": -0.95,
+            "prev_points_change": 133.77,
+            "prev_pct_change": 0.16,
+            "week_points_change": -1407.35,
+            "week_pct_change": -1.68,
+            "comparison_summary": "📉 Pullback / Fall (Rose past day, fell today)",
+        },
+        {
+            "symbol": "^IXIC",
+            "name": "Nasdaq Composite",
+            "today_date": "2026-12-24",
+            "today_close": 25187.15,
+            "prev_close": 25028.96,
+            "points_change": 158.19,
+            "pct_change": 0.63,
+            "prev_points_change": 282.98,
+            "prev_pct_change": 1.14,
+            "week_points_change": 766.97,
+            "week_pct_change": 3.14,
+            "comparison_summary": "🚀 Continued Rise (Up both past day & today)",
+        },
+    ]
+    monkeypatch.setattr(handlers, "fetch_major_indices", lambda: sample_indices)
+    idx_update, idx_status = _make_update(authorized_user)
+    asyncio.run(handlers.indices_command(idx_update, SimpleNamespace(args=[], user_data={})))
+    idx_text = idx_status.edit_text.call_args.args[0]
+    assert "BSE Sensex" in idx_text and "82,179.20 pts" in idx_text
+    assert "Nasdaq Composite" in idx_text and "25,187.15 pts" in idx_text
