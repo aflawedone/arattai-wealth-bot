@@ -1236,9 +1236,16 @@ def _format_company_comparison_message(
         f"• Day Range: {_esc(format_price(comp['today_low'], sym))} – {_esc(format_price(comp['today_high'], sym))}",
         f"• Gap Open: {comp['gap_points']:+,.2f} pts ({comp['gap_pct']:+.2f}%)  |  Intraday: {comp['intraday_points']:+,.2f} pts ({comp['intraday_pct']:+.2f}%)\n",
         f"<b>Past Day ({_esc(comp['prev_date'])}):</b>",
-        f"• Prev Close: {_esc(format_price(comp['prev_close'], sym))}  |  Open: {_esc(format_price(comp['prev_open'], sym))}",
-        f"• Prev Range: {_esc(format_price(comp['prev_low'], sym))} – {_esc(format_price(comp['prev_high'], sym))}",
     ]
+    if comp.get("prev_has_ohlc", comp.get("prev_date") != comp.get("today_date")):
+        lines.extend(
+            [
+                f"• Prev Close: {_esc(format_price(comp['prev_close'], sym))}  |  Open: {_esc(format_price(comp['prev_open'], sym))}",
+                f"• Prev Range: {_esc(format_price(comp['prev_low'], sym))} – {_esc(format_price(comp['prev_high'], sym))}",
+            ]
+        )
+    else:
+        lines.append(f"• Prev Close: <b>{_esc(format_price(comp['prev_close'], sym))}</b>")
     if comp.get("prev_points_change") is not None:
         p_pts = comp["prev_points_change"]
         p_pct = comp["prev_pct_change"]
@@ -1279,13 +1286,13 @@ def _format_company_comparison_message(
             m_icon = "🟢" if m_pts > 0 else ("🔴" if m_pts < 0 else "⚪")
             m_twin = m.get("exchange_twin")
             if m_twin is not None:
-                t_sym = m_twin["symbol"]
-                t_pts = m_twin["points_change"]
-                t_pct = m_twin["pct_change"]
+                first_e, second_e = (m, m_twin) if m_sym.endswith(".NS") else (m_twin, m)
+                first_tag = "NSE" if first_e["symbol"].endswith(".NS") else ("BSE" if first_e["symbol"].endswith(".BO") else "Quote")
+                second_tag = "BSE" if second_e["symbol"].endswith(".BO") else ("NSE" if second_e["symbol"].endswith(".NS") else "Quote")
                 lines.append(
                     f"• {m_icon} <b>{_esc(m['name'][:28])}</b>\n"
-                    f"   NSE <code>{_esc(m_sym)}</code>: {_esc(format_price(m['today_close'], m_sym))} ({m_pts:+,.2f} pts / {m_pct:+.2f}%)\n"
-                    f"   BSE <code>{_esc(t_sym)}</code>: {_esc(format_price(m_twin['today_close'], t_sym))} ({t_pts:+,.2f} pts / {t_pct:+.2f}%)"
+                    f"   {first_tag} <code>{_esc(first_e['symbol'])}</code>: {_esc(format_price(first_e['today_close'], first_e['symbol']))} ({first_e['points_change']:+,.2f} pts / {first_e['pct_change']:+.2f}%)\n"
+                    f"   {second_tag} <code>{_esc(second_e['symbol'])}</code>: {_esc(format_price(second_e['today_close'], second_e['symbol']))} ({second_e['points_change']:+,.2f} pts / {second_e['pct_change']:+.2f}%)"
                 )
             else:
                 lines.append(

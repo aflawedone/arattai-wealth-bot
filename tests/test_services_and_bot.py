@@ -530,6 +530,110 @@ def test_company_search_and_past_day_vs_today_comparison(isolated_db, authorized
     assert "RELIANCE.NS" in plain_text and "RELIANCE.BO" in plain_text
 
 
+def test_yahoo_chart_records_and_single_bar_bse_prev_close(isolated_db, monkeypatch):
+    from app.services import market_data
+
+    # 1. Chart payload parser converts Yahoo v8 timestamps using exchange gmtoffset & deduplicates by date
+    sample_payload = {
+        "meta": {"gmtoffset": 19800, "longName": "Reliance Industries Limited"},
+        "timestamp": [1798083900, 1798108108],
+        "indicators": {
+            "quote": [
+                {
+                    "open": [1230.0, 1236.95],
+                    "high": [1238.0, 1236.95],
+                    "low": [1225.0, 1223.0],
+                    "close": [1233.9, 1227.8],
+                    "volume": [100000, 250000],
+                }
+            ],
+            "adjclose": [{"adjclose": [1233.9, 1227.8]}],
+        },
+    }
+    records = market_data._chart_payload_to_records(sample_payload)
+    assert len(records) == 1
+    assert records[0]["close"] == 1227.8
+
+    # 2. Single-bar .BO series uses _fetch_yahoo_1d_meta previous_close instead of today_open
+    one_bar_df = pd.DataFrame(
+        {
+            "Open": [1236.95],
+            "High": [1236.95],
+            "Low": [1223.0],
+            "Close": [1227.8],
+            "Volume": [250000.0],
+        },
+        index=[datetime(2026, 12, 24)],
+    )
+    monkeypatch.setattr(market_data, "fetch_stock_history", lambda sym, period="1mo": (one_bar_df, "live"))
+    monkeypatch.setattr(
+        market_data,
+        "_fetch_yahoo_1d_meta",
+        lambda sym: {"name": "Reliance Industries Limited", "previous_close": 1233.9, "regular_market_price": 1227.8},
+    )
+    bse_comp = market_data.fetch_company_quote_comparison("RELIANCE.BO")
+    assert bse_comp["name"] == "Reliance Industries Limited"
+    assert bse_comp["prev_has_ohlc"] is False
+    assert bse_comp["prev_close"] == 1233.9
+    assert bse_comp["points_change"] == -6.1
+    assert bse_comp["pct_change"] == -0.49
+
+    msg_text, _ = handlers._format_company_comparison_message(bse_comp)
+    assert "Prev Close: <b>Rs 1,233.90</b>" in msg_text
+    assert "Prev Range:" not in msg_text
+
+    # 3. Groww hourly-to-daily IST aggregation produces multi-day BSE OHLCV bars cleanly
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError("http error")
+
+    def _mock_groww_get(url, **kwargs):
+        if "search/v3/query" in url:
+            return _FakeResp(
+                200,
+                {
+                    "data": {
+                        "content": [
+                            {
+                                "title": "Infosys",
+                                "nse_scrip_code": "INFY",
+                                "bse_scrip_code": "500209",
+                                "entity_type": "Stocks",
+                            }
+                        ]
+                    }
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "candles": [
+                    [1797997500, 1120.5, 1124.0, 1110.0, 1115.0, 100000],  # 2026-12-23 IST morning
+                    [1798015500, 1115.0, 1118.0, 1100.3, 1104.5, 149285],  # 2026-12-23 IST close
+                    [1798083900, 1106.0, 1109.65, 1085.0, 1090.0, 200000], # 2026-12-24 IST morning
+                    [1798105500, 1090.0, 1092.0, 1079.6, 1082.0, 348890],  # 2026-12-24 IST close
+                ]
+            },
+        )
+
+    monkeypatch.setattr(market_data.requests, "get", _mock_groww_get)
+    bse_rows = market_data._fetch_groww_monthly_daily_records("INFY.BO")
+    assert len(bse_rows) == 2
+    assert bse_rows[0]["open"] == 1120.5 and bse_rows[0]["close"] == 1104.5
+    assert bse_rows[1]["open"] == 1106.0 and bse_rows[1]["close"] == 1082.0
+    assert bse_rows[1]["high"] == 1109.65 and bse_rows[1]["low"] == 1079.6
+    groww_hits = market_data._search_groww_companies("infosys", limit=3)
+    assert groww_hits[0]["symbol"] == "INFY.NS"
+
+
 def test_family_authorization_and_portfolio_isolation(isolated_db, authorized_user, monkeypatch):
     from app import config
 

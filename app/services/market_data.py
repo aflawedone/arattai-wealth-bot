@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -57,8 +59,315 @@ def _normalize_yf_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     return clean
 
 
+YAHOO_CHART_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+YAHOO_USER_AGENTS = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edg/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+)
+_yahoo_ua_lock = threading.Lock()
+_yahoo_ua_index = 0
+
+
+def _next_yahoo_slot() -> tuple[str, str]:
+    global _yahoo_ua_index
+    with _yahoo_ua_lock:
+        idx = _yahoo_ua_index
+        _yahoo_ua_index += 1
+    host = YAHOO_CHART_HOSTS[idx % len(YAHOO_CHART_HOSTS)]
+    ua = YAHOO_USER_AGENTS[idx % len(YAHOO_USER_AGENTS)]
+    return host, ua
+
+
+def _yahoo_http_get(path: str, params: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Query Yahoo Finance JSON endpoints using rotating hosts and User-Agents on HTTP 429."""
+    max_attempts = len(YAHOO_USER_AGENTS)
+    for attempt in range(max_attempts):
+        host, ua = _next_yahoo_slot()
+        headers = {
+            "User-Agent": ua,
+            "Accept": "application/json,text/plain,*/*",
+        }
+        try:
+            resp = requests.get(
+                f"https://{host}{path}",
+                params=params,
+                headers=headers,
+                timeout=8,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code == 404:
+                return None
+            if resp.status_code == 429:
+                logger.debug("Yahoo HTTP 429 on %s (attempt %d), rotating UA", host, attempt + 1)
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.05 * (attempt + 1))
+                continue
+        except Exception as exc:
+            logger.debug("Yahoo HTTP request failed on %s: %s", host, exc)
+    return None
+
+
+def _fetch_yahoo_chart_payload(
+    symbol: str,
+    range_str: str = "1mo",
+    interval: str = "1d",
+) -> Optional[dict[str, Any]]:
+    """Query Yahoo Finance v8 chart JSON directly via requests (bypasses crumb/curl_cffi rate limits)."""
+    norm_sym = symbol.strip().upper()
+    payload = _yahoo_http_get(
+        f"/v8/finance/chart/{norm_sym}",
+        {"range": range_str, "interval": interval, "events": "history"},
+    )
+    if not payload:
+        return None
+    results = (payload.get("chart") or {}).get("result") or []
+    if results and isinstance(results[0], dict):
+        return results[0]
+    return None
+
+
+def _chart_payload_to_records(res: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert Yahoo v8 chart JSON payload into deduplicated daily OHLCV records."""
+    meta = res.get("meta") or {}
+    gmtoffset = int(meta.get("gmtoffset") or 0)
+    exchange_tz = timezone(timedelta(seconds=gmtoffset))
+
+    timestamps = res.get("timestamp") or []
+    indicators = res.get("indicators") or {}
+    quote_block = (indicators.get("quote") or [{}])[0] or {}
+    adj_block = (indicators.get("adjclose") or [{}])[0] or {}
+
+    opens = quote_block.get("open") or []
+    highs = quote_block.get("high") or []
+    lows = quote_block.get("low") or []
+    closes = quote_block.get("close") or []
+    volumes = quote_block.get("volume") or []
+    adjcloses = adj_block.get("adjclose") or []
+
+    by_date: dict[str, dict[str, Any]] = {}
+    for idx, ts in enumerate(timestamps):
+        if ts is None or idx >= len(closes):
+            continue
+        raw_close = closes[idx]
+        if raw_close is None:
+            continue
+        c = float(raw_close)
+        if c <= 0:
+            continue
+        o = float(opens[idx]) if idx < len(opens) and opens[idx] is not None else c
+        h = float(highs[idx]) if idx < len(highs) and highs[idx] is not None else max(o, c)
+        l = float(lows[idx]) if idx < len(lows) and lows[idx] is not None else min(o, c)
+        v = float(volumes[idx]) if idx < len(volumes) and volumes[idx] is not None else 0.0
+
+        if idx < len(adjcloses) and adjcloses[idx] is not None:
+            adj_val = float(adjcloses[idx])
+            if adj_val > 0 and abs(adj_val - c) / c > 1e-4:
+                ratio = adj_val / c
+                o *= ratio
+                h *= ratio
+                l *= ratio
+                c = adj_val
+
+        date_str = datetime.fromtimestamp(int(ts), tz=exchange_tz).strftime("%Y-%m-%d")
+        by_date[date_str] = {
+            "date": date_str,
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": v,
+        }
+
+    return list(by_date.values())
+
+
+def _fetch_yahoo_1d_meta(symbol: str) -> dict[str, Any]:
+    """Fetch company name and previous close directly from Yahoo 1d chart metadata."""
+    norm_sym = symbol.strip().upper()
+
+    def _fetch() -> dict[str, Any]:
+        res = _fetch_yahoo_chart_payload(norm_sym, range_str="1d", interval="1d")
+        if not res:
+            raise ValueError(f"No 1d metadata returned for '{norm_sym}'.")
+        meta = res.get("meta") or {}
+        raw_name = meta.get("longName") or meta.get("shortName")
+        prev_close = meta.get("previousClose")
+        if prev_close is None:
+            prev_close = meta.get("chartPreviousClose")
+        reg_price = meta.get("regularMarketPrice")
+        return {
+            "name": str(raw_name).strip() if raw_name else None,
+            "previous_close": round(float(prev_close), 2) if prev_close is not None else None,
+            "regular_market_price": round(float(reg_price), 2) if reg_price is not None else None,
+        }
+
+    data, _ = cached_fetch(
+        cache_key=f"ymeta1d:{norm_sym}",
+        ttl_seconds=settings.CACHE_TTL_STOCKS,
+        fetcher=_fetch,
+        fallback=dict,
+    )
+    return data if isinstance(data, dict) else {}
+
+
+IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+
+
+def _groww_resolve_bse_code(base_sym: str) -> Optional[str]:
+    """Resolve an NSE ticker base (e.g. RELIANCE, INFY) to its BSE numeric scrip code via Groww."""
+    clean_base = base_sym.strip().upper()
+    if not clean_base:
+        return None
+    if clean_base.isdigit():
+        return clean_base
+
+    def _fetch() -> Optional[str]:
+        resp = requests.get(
+            "https://groww.in/v1/api/search/v3/query/global/st_p_query",
+            params={"page": 0, "query": clean_base, "size": 8, "web": "true"},
+            headers=REQUEST_HEADERS,
+            timeout=6,
+        )
+        resp.raise_for_status()
+        items = (resp.json().get("data") or {}).get("content") or []
+        for item in items:
+            nse_code = str(item.get("nse_scrip_code") or "").strip().upper()
+            bse_code = str(item.get("bse_scrip_code") or "").strip()
+            if nse_code == clean_base and bse_code:
+                return bse_code
+        for item in items:
+            bse_code = str(item.get("bse_scrip_code") or "").strip()
+            etype = str(item.get("entity_type") or "").lower()
+            if bse_code and etype in {"stocks", "etf"}:
+                return bse_code
+        raise ValueError(f"No BSE scrip code found on Groww for '{clean_base}'.")
+
+    code, _ = cached_fetch(
+        cache_key=f"groww_bse:{clean_base}",
+        ttl_seconds=86400 * 7,
+        fetcher=_fetch,
+        fallback=lambda: None,
+    )
+    return str(code) if code else None
+
+
+def _fetch_groww_monthly_daily_records(symbol: str) -> list[dict[str, Any]]:
+    """Fetch 1-month hourly candles from Groww NSE/BSE and aggregate into clean IST daily OHLCV records."""
+    norm_sym = symbol.strip().upper()
+    if norm_sym.endswith(".NS"):
+        exch = "NSE"
+        code: Optional[str] = norm_sym[:-3]
+    elif norm_sym.endswith(".BO"):
+        exch = "BSE"
+        code = _groww_resolve_bse_code(norm_sym[:-3])
+    else:
+        return []
+
+    if not code:
+        return []
+
+    try:
+        resp = requests.get(
+            f"https://groww.in/v1/api/charting_service/v2/chart/exchange/{exch}/segment/CASH/{code}/monthly",
+            headers=REQUEST_HEADERS,
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            return []
+        candles = (resp.json() or {}).get("candles") or []
+        days: dict[str, dict[str, Any]] = {}
+        for candle in candles:
+            if not isinstance(candle, (list, tuple)) or len(candle) < 5:
+                continue
+            ts, o, h, l, cl = candle[:5]
+            v = candle[5] if len(candle) > 5 and candle[5] is not None else 0.0
+            if cl is None or float(cl) <= 0:
+                continue
+            o_val = float(o) if o is not None else float(cl)
+            h_val = float(h) if h is not None else max(o_val, float(cl))
+            l_val = float(l) if l is not None else min(o_val, float(cl))
+            c_val = float(cl)
+            v_val = float(v)
+            date_str = datetime.fromtimestamp(int(ts), tz=IST_TIMEZONE).strftime("%Y-%m-%d")
+            if date_str not in days:
+                days[date_str] = {
+                    "date": date_str,
+                    "open": o_val,
+                    "high": h_val,
+                    "low": l_val,
+                    "close": c_val,
+                    "volume": v_val,
+                }
+            else:
+                days[date_str]["high"] = max(days[date_str]["high"], h_val)
+                days[date_str]["low"] = min(days[date_str]["low"], l_val)
+                days[date_str]["close"] = c_val
+                days[date_str]["volume"] = max(days[date_str]["volume"], v_val)
+        return list(days.values())
+    except Exception as exc:
+        logger.debug("Groww monthly chart fetch failed for %s: %s", norm_sym, exc)
+        return []
+
+
+def _search_groww_companies(query: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Fallback company search via Groww public search API when Yahoo Search is rate-limited."""
+    try:
+        resp = requests.get(
+            "https://groww.in/v1/api/search/v3/query/global/st_p_query",
+            params={"page": 0, "query": query.strip(), "size": max(8, limit * 2), "web": "true"},
+            headers=REQUEST_HEADERS,
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            return []
+        items = (resp.json().get("data") or {}).get("content") or []
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in items:
+            etype = str(item.get("entity_type") or "").strip().lower()
+            if etype not in {"stocks", "etf"}:
+                continue
+            nse_code = str(item.get("nse_scrip_code") or "").strip().upper()
+            bse_code = str(item.get("bse_scrip_code") or "").strip().upper()
+            title = str(item.get("title") or "").strip()
+            if nse_code:
+                sym = f"{nse_code}.NS"
+                exch = "NSE"
+            elif bse_code:
+                sym = f"{bse_code}.BO"
+                exch = "BSE"
+            else:
+                continue
+            if sym in seen:
+                continue
+            seen.add(sym)
+            results.append(
+                {
+                    "symbol": sym,
+                    "name": title or sym,
+                    "exchange": exch,
+                    "quote_type": "ETF" if etype == "etf" else "EQUITY",
+                }
+            )
+            if len(results) >= limit:
+                break
+        return results
+    except Exception as exc:
+        logger.debug("Groww company search failed for %s: %s", query, exc)
+        return []
+
+
 def _probe_yfinance_has_data(symbol: str) -> bool:
-    """Check quickly whether a symbol returns valid recent OHLCV rows in yfinance."""
+    """Check quickly whether a symbol returns valid recent OHLCV rows."""
+    res = _fetch_yahoo_chart_payload(symbol, range_str="5d", interval="1d")
+    if res and _chart_payload_to_records(res):
+        return True
+    if symbol.strip().upper().endswith((".NS", ".BO")) and _fetch_groww_monthly_daily_records(symbol):
+        return True
     try:
         hist = yf.Ticker(symbol).history(period="5d", interval="1d", auto_adjust=True)
         return hist is not None and not hist.empty and "Close" in hist.columns
@@ -145,6 +454,22 @@ def fetch_stock_history(symbol: str, period: str = "1y") -> tuple[pd.DataFrame, 
     norm_symbol = symbol.strip().upper()
 
     def _fetch() -> list[dict[str, Any]]:
+        if period in {"5d", "1mo"} and norm_symbol.endswith(".BO"):
+            groww_records = _fetch_groww_monthly_daily_records(norm_symbol)
+            if groww_records:
+                return groww_records[-5:] if period == "5d" else groww_records
+
+        chart_res = _fetch_yahoo_chart_payload(norm_symbol, range_str=period, interval="1d")
+        if chart_res:
+            chart_records = _chart_payload_to_records(chart_res)
+            if chart_records:
+                return chart_records
+
+        if period in {"5d", "1mo"} and norm_symbol.endswith(".NS"):
+            groww_records = _fetch_groww_monthly_daily_records(norm_symbol)
+            if groww_records:
+                return groww_records[-5:] if period == "5d" else groww_records
+
         ticker = yf.Ticker(norm_symbol)
         hist = ticker.history(period=period, interval="1d", auto_adjust=True)
         hist = _normalize_yf_dataframe(hist)
@@ -638,9 +963,21 @@ def search_companies(query: str, limit: int = 5) -> tuple[list[dict[str, Any]], 
         raise ValueError("Search query cannot be empty.")
 
     def _fetch() -> list[dict[str, Any]]:
-        search_obj = yf.Search(cleaned, max_results=max(10, limit * 3), news_count=0)
-        raw_quotes = getattr(search_obj, "quotes", None) or []
-        parsed = _normalize_search_quotes(raw_quotes, limit=limit)
+        search_payload = _yahoo_http_get(
+            "/v1/finance/search",
+            {"q": cleaned, "quotesCount": max(10, limit * 3), "newsCount": 0},
+        )
+        raw_quotes = (search_payload or {}).get("quotes") or []
+        parsed = _normalize_search_quotes(raw_quotes, limit=limit) if raw_quotes else []
+
+        if not parsed:
+            parsed = _search_groww_companies(cleaned, limit=limit)
+
+        if not parsed:
+            search_obj = yf.Search(cleaned, max_results=max(10, limit * 3), news_count=0)
+            raw_quotes = getattr(search_obj, "quotes", None) or []
+            parsed = _normalize_search_quotes(raw_quotes, limit=limit)
+
         if not parsed:
             raise ValueError(f"No matches returned for '{cleaned}'.")
         return parsed
@@ -681,7 +1018,9 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
     today_low = round(float(today_row.get("Low", today_row["Close"])), 2)
     today_close = round(float(today_row["Close"]), 2)
 
+    meta_1d: Optional[dict[str, Any]] = None
     if len(df) >= 2:
+        prev_has_ohlc = True
         prev_row = df.iloc[-2]
         prev_date = df.index[-2].strftime("%Y-%m-%d")
         prev_open = round(float(prev_row.get("Open", prev_row["Close"])), 2)
@@ -689,11 +1028,16 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
         prev_low = round(float(prev_row.get("Low", prev_row["Close"])), 2)
         prev_close = round(float(prev_row["Close"]), 2)
     else:
-        prev_date = today_date
-        prev_open = today_open
-        prev_high = today_high
-        prev_low = today_low
-        prev_close = today_open
+        prev_has_ohlc = False
+        prev_date = "Previous Trading Day"
+        meta_prev: Optional[float] = None
+        if src != "mock":
+            meta_1d = _fetch_yahoo_1d_meta(norm_sym)
+            meta_prev = meta_1d.get("previous_close")
+        prev_close = round(float(meta_prev), 2) if meta_prev is not None else today_open
+        prev_open = prev_close
+        prev_high = prev_close
+        prev_low = prev_close
 
     points_change = round(today_close - prev_close, 2)
     pct_change = round((points_change / prev_close) * 100.0, 2) if prev_close else 0.0
@@ -741,11 +1085,16 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
 
     name = display_name
     if not name:
-        try:
-            fund, _ = fetch_stock_fundamentals(norm_sym)
-            name = fund.get("name") or norm_sym
-        except Exception:
-            name = norm_sym
+        if src != "mock":
+            if meta_1d is None:
+                meta_1d = _fetch_yahoo_1d_meta(norm_sym)
+            name = meta_1d.get("name")
+        if not name:
+            try:
+                fund, _ = fetch_stock_fundamentals(norm_sym)
+                name = fund.get("name") or norm_sym
+            except Exception:
+                name = norm_sym
 
     return {
         "symbol": norm_sym,
@@ -758,6 +1107,7 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
         "today_high": today_high,
         "today_low": today_low,
         "today_close": today_close,
+        "prev_has_ohlc": prev_has_ohlc,
         "prev_date": prev_date,
         "prev_open": prev_open,
         "prev_high": prev_high,
@@ -844,23 +1194,28 @@ def search_and_compare_companies(query: str, limit: int = 3) -> dict[str, Any]:
         if len(distinct_items) >= limit:
             break
 
-    symbols_to_fetch: list[tuple[str, Optional[str]]] = []
-    for item in distinct_items:
+    primary_batch: list[tuple[str, Optional[str]]] = []
+    secondary_batch: list[tuple[str, Optional[str]]] = []
+    for idx, item in enumerate(distinct_items):
         sym = item["symbol"]
         name = item.get("name")
-        symbols_to_fetch.append((sym, name))
+        target_batch = primary_batch if idx == 0 else secondary_batch
+        target_batch.append((sym, name))
         twin_sym = get_exchange_twin_symbol(sym)
         if twin_sym:
-            symbols_to_fetch.append((twin_sym, name))
+            target_batch.append((twin_sym, name))
 
     fetched_map: dict[str, Optional[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        future_map = {
-            pool.submit(_safe_quote_comparison, sym, name): sym
-            for sym, name in symbols_to_fetch
-        }
-        for future, sym in future_map.items():
-            fetched_map[sym] = future.result()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for batch in (primary_batch, secondary_batch):
+            if not batch:
+                continue
+            future_map = {
+                pool.submit(_safe_quote_comparison, sym, name): sym
+                for sym, name in batch
+            }
+            for future, sym in future_map.items():
+                fetched_map[sym] = future.result()
 
     comparisons: list[dict[str, Any]] = []
     for item in distinct_items:
@@ -869,12 +1224,17 @@ def search_and_compare_companies(query: str, limit: int = 3) -> dict[str, Any]:
         twin_sym = get_exchange_twin_symbol(sym)
         twin_comp = fetched_map.get(twin_sym) if twin_sym else None
 
+        fell_back_to_twin = False
         if comp is None and twin_comp is not None:
             comp = twin_comp
             twin_comp = None
+            fell_back_to_twin = True
 
         if comp is not None:
-            comp["exchange"] = item.get("exchange", "")
+            if fell_back_to_twin:
+                comp["exchange"] = "BSE" if comp["symbol"].endswith(".BO") else ("NSE" if comp["symbol"].endswith(".NS") else item.get("exchange", ""))
+            else:
+                comp["exchange"] = item.get("exchange", "")
             comp["exchange_twin"] = twin_comp
             comparisons.append(comp)
 
