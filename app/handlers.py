@@ -112,38 +112,67 @@ def _get_awaiting(context: ContextTypes.DEFAULT_TYPE) -> Optional[str]:
 
 
 def _main_menu_keyboard() -> InlineKeyboardMarkup:
-    """Interactive inline button dashboard for one-tap mobile navigation."""
+    """Clean, simple category dashboard for easy mobile navigation."""
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("🔎 Search Company", callback_data="prompt:search"),
-                InlineKeyboardButton("📊 Sensex & Nasdaq", callback_data="cmd:indices"),
+                InlineKeyboardButton("🔍 Search & Markets", callback_data="menu:markets"),
+                InlineKeyboardButton("📈 Predict & Wealth", callback_data="menu:invest"),
             ],
             [
-                InlineKeyboardButton("🔮 Predict Stock", callback_data="prompt:predict"),
-                InlineKeyboardButton("🔍 Screen Sector", callback_data="prompt:screen"),
+                InlineKeyboardButton("⚡ Day-Trading Studio", callback_data="cmd:daytrade"),
+                InlineKeyboardButton("💼 Portfolio & Tax", callback_data="menu:portfolio"),
             ],
             [
-                InlineKeyboardButton("📈 Macro Trends", callback_data="cmd:trends"),
-                InlineKeyboardButton("🏦 Active IPOs", callback_data="cmd:ipo"),
-            ],
-            [
-                InlineKeyboardButton("🪙 Gold / FD / RD", callback_data="cmd:rates"),
-                InlineKeyboardButton("🥧 Capital Split", callback_data="prompt:allocate"),
-            ],
-            [
-                InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
-                InlineKeyboardButton("💼 My Portfolio", callback_data="cmd:portfolio"),
-            ],
-            [
-                InlineKeyboardButton("⚡ Day-Trader Hub", callback_data="cmd:daytrade"),
-                InlineKeyboardButton("🔔 Price Alerts", callback_data="prompt:alert"),
-            ],
-            [
-                InlineKeyboardButton("🧾 Tax Calculator", callback_data="prompt:tax"),
+                InlineKeyboardButton("🔔 Price Alerts", callback_data="guide:alert"),
+                InlineKeyboardButton("📖 How Everything Works", callback_data="menu:guide"),
             ],
         ]
     )
+
+
+def _markets_menu_keyboard() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [InlineKeyboardButton("🔍 Search Any Stock (NSE + BSE)", callback_data="guide:search")],
+            [InlineKeyboardButton("📊 Live Sensex, Nifty & Nasdaq", callback_data="guide:indices")],
+            [InlineKeyboardButton("📰 Company News & Today's Move", callback_data="guide:daynews")],
+        ]
+    )
+
+
+def _invest_menu_keyboard() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("🔮 15-Day Stock Forecast", callback_data="guide:predict"),
+                InlineKeyboardButton("🏆 Best Stocks by Sector", callback_data="guide:screen"),
+            ],
+            [
+                InlineKeyboardButton("🚀 Hot Sector Trends", callback_data="guide:trends"),
+                InlineKeyboardButton("🏦 Active IPOs", callback_data="guide:ipo"),
+            ],
+            [
+                InlineKeyboardButton("🪙 Gold, FD & RD Rates", callback_data="guide:rates"),
+                InlineKeyboardButton("🥧 Money Split Planner", callback_data="guide:allocate"),
+            ],
+        ]
+    )
+
+
+def _portfolio_menu_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("➕ Log a Buy Trade", callback_data="guide:buy"),
+            InlineKeyboardButton("💼 View My Portfolio", callback_data="guide:portfolio"),
+        ],
+        [
+            InlineKeyboardButton("🧾 Tax Calculator", callback_data="guide:tax"),
+        ],
+    ]
+    if is_owner:
+        rows[1].append(InlineKeyboardButton("👥 Family Access", callback_data="guide:users"))
+    return _back_to_menu_keyboard(rows)
 
 
 def _back_to_menu_keyboard(extra_rows: Optional[list[list[InlineKeyboardButton]]] = None) -> InlineKeyboardMarkup:
@@ -290,10 +319,10 @@ def owner_only(
 
 
 def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], is_owner: bool = False) -> str:
-    """Build clean mobile-friendly /start dashboard text with tap-to-copy examples."""
+    """Build clean, simple /start welcome dashboard grouped into 4 plain-English categories."""
     lines = [
-        "<b>Arth-AI — Personal Wealth, Stock &amp; Tax Assistant</b>",
-        f"💼 <b>Tracked Holdings:</b> {holdings_count} active  |  ⏰ <b>Briefing:</b> Mon–Fri 9:00 AM IST",
+        "<b>Arth-AI — Simple Stock, Wealth &amp; Day-Trade Assistant</b>",
+        f"💼 <b>Tracked Holdings:</b> {holdings_count}  |  ⏰ <b>Briefing:</b> Mon–Fri 9:00 AM IST",
     ]
     if not db_ok:
         lines.append(f"⚠️ <i>Storage temporarily unavailable ({_esc(db_err or 'retrying')})</i>")
@@ -301,32 +330,17 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], i
     lines.extend(
         [
             "",
-            "👇 <b>Tap a button below</b> or copy/tap any example:",
+            "👇 <b>Tap any button below</b> — every function shows a quick <b>How-To Manual</b> first before running!",
+            "<i>Or just type any company name (like</i> <code>Reliance</code> <i>or</i> <code>Tesla</code><i>) for instant NSE + BSE prices.</i>",
             "",
-            "• <b>Search Company &amp; Day Compare</b> → /search",
-            "   Ex: <code>/search Tata</code> or <code>/search BSE Sensex</code>",
-            "• <b>BSE Sensex &amp; Nasdaq Live</b> → /indices",
-            "• <b>Stock Forecast &amp; Chart</b> → /predict",
-            "   Ex: <code>/predict TCS</code> or <code>/predict NVDA</code>",
-            "• <b>Fundamental Screener</b> → /screen",
-            "   Ex: <code>/screen IT</code> or <code>/screen US_TECH</code>",
-            "• <b>Sector Momentum</b> → /trends",
-            "• <b>Active Mainboard IPOs</b> → /ipo",
-            "• <b>Gold, Silver &amp; PSU FD/RD</b> → /rates",
-            "• <b>Asset Allocation Chart</b> → /allocate",
-            "   Ex: <code>/allocate 100000 moderate</code>",
-            "• <b>Log a Buy Trade</b> → /buy",
-            "   Ex: <code>/buy INFY.NS 20 1520 2024-06-10</code>",
-            "• <b>Live Portfolio P&amp;L</b> → /portfolio",
-            "• <b>Day-Trader Hub &amp; Time Machine</b> → /daytrade",
-            "   Ex: <code>/scan india</code>, <code>/tradeplan RELIANCE</code>, <code>/timemachine TSLA</code>",
-            "• <b>Live Stop/Target Alerts</b> → /alert  (e.g. <code>/alert RELIANCE 1250</code>)",
-            "• <b>Budget 2024 Tax Calc</b> → /tax",
-            "   Ex: <code>/tax INFY.NS</code> or <code>/tax 1500 2100 50 400 equity</code>",
+            "• 🔍 <b>Search &amp; Markets</b> — NSE + BSE prices, Sensex, Nasdaq &amp; news",
+            "• 📈 <b>Predict &amp; Wealth</b> — Stock forecast (<code>/predict TCS</code>), top picks, IPOs, Gold/FD &amp; split",
+            "• ⚡ <b>Day-Trading Studio</b> — Find breakouts, plan Stop/Target, 10k Time Machine &amp; risk check",
+            "• 💼 <b>Portfolio &amp; Tax</b> — Log trades, profit/loss &amp; Indian tax calculator",
         ]
     )
     if is_owner:
-        lines.append("• <b>Family Access</b> → /users  |  <code>/allow &lt;id&gt; Father</code>")
+        lines.append("• 👥 <b>Family Access</b> — Add family Telegram IDs via <code>/allow &lt;id&gt; Name</code>")
     return "\n".join(lines)
 
 
@@ -420,11 +434,14 @@ async def _execute_predict(target_msg: Message, raw_ticker: str) -> None:
 
 def _predict_usage_text() -> str:
     return (
-        "<b>🔮 Stock Technicals &amp; 15-Day Forecast</b>\n\n"
-        "<b>How to use:</b>\n"
-        "• Indian stocks (auto-adds <code>.NS</code>): <code>/predict TCS</code> or <code>/predict RELIANCE.NS</code>\n"
-        "• US stocks: <code>/predict NVDA</code> or <code>/predict AAPL</code>\n\n"
-        "<i>Tap a quick example below, or just reply with any ticker symbol (e.g.</i> <code>INFY</code><i>):</i>"
+        "<b>🔮 15-Day Stock Forecast &amp; Chart</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Checks price momentum (RSI &amp; moving averages), draws a dark-mode chart, and estimates a 15-day trend.\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "1. Tap any example button below, or type a stock name like <code>TCS</code> or <code>NVDA</code>.\n"
+        "2. Indian NSE stocks add <code>.NS</code> automatically.\n"
+        "3. In the result: <b>RSI &lt; 30</b> = oversold, <b>RSI &gt; 70</b> = overheated.\n\n"
+        "<i>👇 Pick a stock below or reply with any ticker:</i>"
     )
 
 
@@ -504,14 +521,13 @@ async def _execute_screen(target_msg: Message, sector_input: str) -> None:
 def _screen_usage_text() -> str:
     sectors_list = ", ".join(sorted(SECTOR_UNIVERSES.keys()))
     return (
-        "<b>🔍 Fundamental Stock Screener</b>\n"
-        "<i>Screens for ROE &gt; 15%, Debt/Equity &lt; 1.0, and positive EPS growth.</i>\n\n"
-        "<b>Examples:</b>\n"
-        "• <code>/screen IT</code>\n"
-        "• <code>/screen US_TECH</code>\n"
-        "• <code>/screen PHARMA</code>\n"
-        f"<b>Supported:</b> {_esc(sectors_list)}\n\n"
-        "<i>Tap a sector button below or reply with a sector name:</i>"
+        "<b>🏆 Best Stocks by Sector (Screener)</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Checks top companies in a sector and picks financially strong stocks (ROE &gt; 15% high return, low debt, growing profits).\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "1. Tap any sector button below (like <code>IT</code> or <code>US_TECH</code>).\n"
+        "2. Or type any supported sector name: <code>" + _esc(sectors_list) + "</code>\n\n"
+        "<i>👇 Pick a sector below to see top picks:</i>"
     )
 
 
@@ -757,14 +773,13 @@ async def _execute_allocate(target_msg: Message, raw_amount: str, raw_risk: str)
 
 def _allocate_usage_text() -> str:
     return (
-        "<b>🥧 Capital Allocation &amp; Donut Chart</b>\n\n"
-        "<b>Format:</b> <code>/allocate &lt;amount&gt; &lt;risk&gt;</code>\n"
-        "<b>Risk options:</b> <code>low</code>, <code>moderate</code>, <code>high</code>\n\n"
-        "<b>Examples:</b>\n"
-        "• <code>/allocate 100000 moderate</code>\n"
-        "• <code>/allocate 500000 high</code>\n"
-        "• <code>/allocate 50000 low</code>\n\n"
-        "<i>Tap a preset below or reply with amount &amp; risk (e.g.</i> <code>150000 moderate</code><i>):</i>"
+        "<b>🥧 Money Split Planner (Asset Allocation)</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Divides your investment money across Stocks, Gold/Silver ETFs, and Safe Bank FDs based on your comfort with risk, and draws a Donut chart.\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "1. Tap any ready preset below (like <code>₹1L • Moderate</code>).\n"
+        "2. Or reply with <code>&lt;amount&gt; &lt;low|moderate|high&gt;</code>, e.g. <code>150000 moderate</code>.\n\n"
+        "<i>👇 Pick an option below or type your amount &amp; risk:</i>"
     )
 
 
@@ -845,14 +860,15 @@ async def _execute_buy(target_msg: Message, args: list[str], user_id: Optional[i
 
 def _buy_usage_text() -> str:
     return (
-        "<b>➕ Log a Trade to Your Portfolio</b>\n\n"
-        "<b>Format:</b> <code>/buy &lt;symbol&gt; &lt;qty&gt; &lt;buy_price&gt; [YYYY-MM-DD]</code>\n"
-        "<i>(Date is optional and defaults to today IST.)</i>\n\n"
-        "<b>Examples:</b>\n"
-        "• <code>/buy INFY.NS 20 1520 2024-06-10</code>\n"
-        "• <code>/buy TCS 5 4100</code>\n"
-        "• <code>/buy GOLDBEES.NS 100 60.50 2025-01-15</code>\n\n"
-        "<i>Reply directly with:</i> <code>TCS 10 4000</code> <i>(or tap /buy example above):</i>"
+        "<b>➕ Log a Buy Trade to Portfolio</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Saves a stock or ETF you bought into your private family portfolio so the bot tracks live Profit/Loss and holding days for tax.\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "Reply directly with: <code>SYMBOL QTY PRICE [YYYY-MM-DD]</code>\n"
+        "• Example 1: <code>TCS 5 4100</code> (uses today's date)\n"
+        "• Example 2: <code>INFY.NS 20 1520 2024-06-10</code>\n"
+        "• Example 3: <code>GOLDBEES.NS 100 60.50</code>\n\n"
+        "<i>👇 Type your trade details below to save it:</i>"
     )
 
 
@@ -1097,16 +1113,14 @@ async def _execute_tax(target_msg: Message, args: list[str], user_id: Optional[i
 
 def _tax_usage_text() -> str:
     return (
-        "<b>🧾 Post-Budget 2024 Indian Tax Calculator</b>\n\n"
-        "<b>Mode 1 — From Saved Portfolio:</b>\n"
-        "• <code>/tax INFY.NS</code>\n\n"
-        "<b>Mode 2 — Manual Calculation:</b>\n"
-        "<code>/tax &lt;buy&gt; &lt;sell&gt; &lt;qty&gt; &lt;days&gt; [equity|gold|fd]</code>\n"
-        "• Equity LTCG (&gt;365d): <code>/tax 1500 2100 500 400 equity</code>\n"
-        "• Equity STCG (&lt;=365d): <code>/tax 1500 2100 50 200 equity</code>\n"
-        "• Gold ETF: <code>/tax 60 85 200 180 gold</code>\n"
-        "• FD / RD + TDS: <code>/tax 100 115 4000 365 fd</code>\n\n"
-        "<i>Tap a sample calculation below or reply with parameters:</i>"
+        "<b>🧾 Indian Capital Gains Tax Calculator</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Calculates post-Budget 2024 tax on selling Stocks, Gold ETFs, or FDs (Short-Term 20% vs Long-Term 12.5% above ₹1.25L exemption) and shows your net profit.\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "• <b>From Portfolio:</b> Type a saved stock like <code>INFY.NS</code>\n"
+        "• <b>Custom Check:</b> Type <code>&lt;buy&gt; &lt;sell&gt; &lt;qty&gt; &lt;days&gt; [equity|gold|fd]</code>\n"
+        "   Ex: <code>1500 2100 500 400 equity</code>\n\n"
+        "<i>👇 Tap a sample calculation below or reply with your numbers:</i>"
     )
 
 
@@ -1226,12 +1240,13 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 def _search_usage_text() -> str:
     return (
-        "<b>🔎 Company Search &amp; Past Day vs Today Comparison</b>\n\n"
-        "<b>How to use:</b>\n"
-        "• By company name (shows <b>both NSE &amp; BSE</b>): <code>/search Reliance</code> or <code>/search Tata</code>\n"
-        "• By ticker or index: <code>/search INFY.NS</code>, <code>/search BSE Sensex</code>, <code>/search Nasdaq</code>\n\n"
-        "<i>Shows exact points in Growth/Loss, NSE vs BSE prices, and Today vs Past Day rise/fall.\n"
-        "Tap a popular company below or reply directly with any company name:</i>"
+        "<b>🔍 Search Any Company (NSE + BSE)</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Finds live prices on <b>both NSE (.NS) and BSE (.BO)</b> side-by-side (or US stocks), shows points up/down, and compares Today vs Yesterday.\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "1. Tap any popular stock/index button below.\n"
+        "2. Or simply type any name like <code>Reliance</code>, <code>Tata</code>, or <code>BSE Sensex</code>.\n\n"
+        "<i>👇 Pick an example below or reply with any company name:</i>"
     )
 
 
@@ -1476,6 +1491,233 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await _execute_search(update.effective_message, " ".join(context.args))
 
 
+async def _send_function_manual(
+    target_msg: Message,
+    fn_key: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: Optional[int] = None,
+) -> None:
+    """Show a plain-English manual ('What it does' + 'How to use') BEFORE running any function."""
+    key = (fn_key or "").strip().lower()
+
+    if key == "search":
+        _set_awaiting(context, "search")
+        await target_msg.reply_text(_search_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_search_help_markup())
+        return
+    if key == "predict":
+        _set_awaiting(context, "predict")
+        await target_msg.reply_text(_predict_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_predict_help_markup())
+        return
+    if key == "screen":
+        _set_awaiting(context, "screen")
+        await target_msg.reply_text(_screen_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_screen_help_markup())
+        return
+    if key == "allocate":
+        _set_awaiting(context, "allocate")
+        await target_msg.reply_text(_allocate_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_allocate_help_markup())
+        return
+    if key == "buy":
+        _set_awaiting(context, "buy")
+        await target_msg.reply_text(
+            _buy_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard([[InlineKeyboardButton("⬅️ Portfolio Menu", callback_data="menu:portfolio")]]),
+        )
+        return
+    if key == "tax":
+        _set_awaiting(context, "tax")
+        await target_msg.reply_text(_tax_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_tax_help_markup())
+        return
+    if key == "tradeplan":
+        _set_awaiting(context, "tradeplan")
+        await target_msg.reply_text(_tradeplan_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_tradeplan_help_markup())
+        return
+    if key == "timemachine":
+        _set_awaiting(context, "timemachine")
+        await target_msg.reply_text(_timemachine_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_timemachine_help_markup())
+        return
+    if key == "alert":
+        _set_awaiting(context, "alert")
+        await target_msg.reply_text(_alert_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_alert_help_markup())
+        return
+    if key == "daynews":
+        _set_awaiting(context, "daynews")
+        await target_msg.reply_text(
+            "<b>📰 Company News &amp; Today's Move</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Fetches the latest news headlines for any Indian or US company along with today's price gain/loss so you know why it is moving.\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap a stock below or reply with any company symbol like <code>RELIANCE</code> or <code>TSLA</code>.\n\n"
+            "<i>👇 Pick a stock below or reply with a ticker:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [
+                    [
+                        InlineKeyboardButton("RELIANCE.NS", callback_data="run:daynews:RELIANCE.NS"),
+                        InlineKeyboardButton("TCS.NS", callback_data="run:daynews:TCS.NS"),
+                        InlineKeyboardButton("TSLA", callback_data="run:daynews:TSLA"),
+                    ],
+                    [InlineKeyboardButton("⬅️ Markets Menu", callback_data="menu:markets")],
+                ]
+            ),
+        )
+        return
+    if key in {"earnings", "research", "pelosi"}:
+        _set_awaiting(context, "earnings")
+        await target_msg.reply_text(
+            "<b>🏛️ US Earnings &amp; Congress Trade Tracker</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "• <b>US Earnings:</b> Reads official SEC filings to show quarterly revenue, profit &amp; EPS growth.\n"
+            "• <b>Congress Tracker:</b> Shows public stock trades disclosed by US Congress members (e.g. Nancy Pelosi).\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap any button below, or reply with a US stock ticker like <code>TSLA</code> or <code>NVDA</code>.\n\n"
+            "<i>👇 Choose an option below:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [
+                    [
+                        InlineKeyboardButton("▶️ TSLA Earnings", callback_data="run:earnings:TSLA"),
+                        InlineKeyboardButton("▶️ NVDA Earnings", callback_data="run:earnings:NVDA"),
+                        InlineKeyboardButton("▶️ AAPL Earnings", callback_data="run:earnings:AAPL"),
+                    ],
+                    [InlineKeyboardButton("▶️ View Pelosi Congress Trades", callback_data="run:pelosi")],
+                    [InlineKeyboardButton("⬅️ Day-Trading Studio", callback_data="cmd:daytrade")],
+                ]
+            ),
+        )
+        return
+
+    _set_awaiting(context, None)
+
+    manuals: dict[str, tuple[str, list[list[InlineKeyboardButton]]]] = {
+        "indices": (
+            "<b>📊 Live Sensex, Nifty 50 &amp; Nasdaq</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Shows live index points for <b>BSE Sensex</b>, <b>Nifty 50</b>, <b>Nasdaq</b> &amp; <b>S&amp;P 500</b>, plus whether each market rose or fell today vs yesterday.\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap <b>Show Live Results</b> below (or type <code>/indices</code> anytime).\n"
+            "• 🟢 Green = up vs yesterday's close  |  🔴 Red = down vs yesterday.",
+            [
+                [InlineKeyboardButton("▶️ Show Live Market Indices", callback_data="run:indices")],
+                [InlineKeyboardButton("⬅️ Markets Menu", callback_data="menu:markets")],
+            ],
+        ),
+        "trends": (
+            "<b>🚀 Hot Sector Trends</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Compares 30-day and 90-day performance across major Indian &amp; global sectors (IT, Pharma, Auto, Banking, US Tech) to show where momentum is strongest.\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap <b>Show Sector Trends</b> below (or type <code>/trends</code>).\n"
+            "• Sectors positive in both 30D &amp; 90D have steady uptrends.",
+            [
+                [InlineKeyboardButton("▶️ Show Sector Trends Now", callback_data="run:trends")],
+                [InlineKeyboardButton("⬅️ Invest Menu", callback_data="menu:invest")],
+            ],
+        ),
+        "ipo": (
+            "<b>🏦 Active Indian Mainboard IPOs</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Lists open or upcoming Indian mainboard IPOs with dates, price band, and an automated quality score (checking institutional demand &amp; fresh issue ratio).\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap <b>Check Active IPOs</b> below (or type <code>/ipo</code>).",
+            [
+                [InlineKeyboardButton("▶️ Check Active IPOs Now", callback_data="run:ipo")],
+                [InlineKeyboardButton("⬅️ Invest Menu", callback_data="menu:invest")],
+            ],
+        ),
+        "rates": (
+            "<b>🪙 Gold, Silver, Bank FD &amp; RD Rates</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Shows live Indian Gold &amp; Silver ETF prices (<code>GOLDBEES</code>, <code>SILVERBEES</code>), top PSU Bank Fixed Deposit rates, and Recurring Deposit returns.\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap <b>Show Live Rates</b> below (or type <code>/rates</code>).",
+            [
+                [InlineKeyboardButton("▶️ Show Gold, FD & RD Rates", callback_data="run:rates")],
+                [InlineKeyboardButton("⬅️ Invest Menu", callback_data="menu:invest")],
+            ],
+        ),
+        "portfolio": (
+            "<b>💼 My Portfolio Tracker</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Lists all your logged buy trades, fetches live stock prices, and calculates total Profit/Loss and holding days (for Indian LTCG/STCG tax tracking).\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap <b>Load My Portfolio</b> below (or use <b>Log a Buy Trade</b> first if your list is empty).",
+            [
+                [InlineKeyboardButton("▶️ Load My Portfolio Now", callback_data="run:portfolio")],
+                [
+                    InlineKeyboardButton("➕ Log a Buy Trade", callback_data="guide:buy"),
+                    InlineKeyboardButton("⬅️ Portfolio Menu", callback_data="menu:portfolio"),
+                ],
+            ],
+        ),
+        "users": (
+            "<b>👥 Family Access Manager (Owner Only)</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Lets you authorize family members (Father, Sister, etc.) so each person gets their own private portfolio, alerts, and trade plans.\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "1. Ask them to open <code>@Arthik_Financial_Bot</code> and tap Start — the bot displays their User ID.\n"
+            "2. Run <code>/allow &lt;user_id&gt; Father</code> to approve (or <code>/revoke &lt;user_id&gt;</code> to remove).",
+            [
+                [InlineKeyboardButton("▶️ List Authorized Users", callback_data="run:users")],
+                [InlineKeyboardButton("⬅️ Portfolio Menu", callback_data="menu:portfolio")],
+            ],
+        ),
+        "scan": (
+            "<b>1️⃣ Stock Scanner — Find Moving Stocks</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Scans top Indian NSE and US stocks to spot simple price setups — saving you from checking charts manually.\n\n"
+            "<b>🛠 How to use &amp; what patterns mean:</b>\n"
+            "Tap a market below (or type <code>/scan</code>). Signals we spot:\n"
+            "• <b>20D Breakout:</b> Today's price beat the highest close of the last 20 days.\n"
+            "• <b>Bull Flag:</b> Strong rally followed by a calm pause.\n"
+            "• <b>Oversold Bounce:</b> Stock dropped sharply (RSI &lt; 30) and just bounced up.\n"
+            "• <b>Opening-Range Breakout:</b> Broke above its first 15-minute high today.\n\n"
+            "<i>👇 Choose which market to scan now:</i>",
+            [
+                [
+                    InlineKeyboardButton("🇮🇳 Scan India Stocks", callback_data="run:scan:india"),
+                    InlineKeyboardButton("🇺🇸 Scan US Stocks", callback_data="run:scan:us"),
+                ],
+                [InlineKeyboardButton("⚡ Scan Opening-Range Breakouts", callback_data="run:scan:orb")],
+                [InlineKeyboardButton("⬅️ Day-Trading Studio", callback_data="cmd:daytrade")],
+            ],
+        ),
+        "risk": (
+            "<b>4️⃣ Share Size &amp; Risk Check</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Calculates <b>how many shares</b> to buy from your active trade plan so that even if your Stop-Loss hits, you never lose more than your limit (default ₹1,500 India / $50 US).\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "1. Create a plan first using Step 2 (<code>/tradeplan RELIANCE</code>).\n"
+            "2. Tap <b>Check Risk Now</b> to get a <b>PASS</b> or <b>BLOCK</b> safety check.\n"
+            "3. Change your limits anytime with <code>/rules IN 100000 1500</code> or <code>/rules US 5000 50</code>.",
+            [
+                [InlineKeyboardButton("▶️ Check Risk on Active Plan", callback_data="run:risk:")],
+                [InlineKeyboardButton("⚙️ View My Current Rules", callback_data="run:rules")],
+                [InlineKeyboardButton("⬅️ Day-Trading Studio", callback_data="cmd:daytrade")],
+            ],
+        ),
+        "paper": (
+            "<b>📝 Practice (Paper) Trade Log</b>\n\n"
+            "<b>📘 What it does:</b>\n"
+            "Records simulated day trades you approved after passing Risk Check — so you can test strategies with zero real money.\n\n"
+            "<b>🛠 How to use:</b>\n"
+            "Tap <b>Open Practice Log</b> below, or approve a trade after running <b>Share Size &amp; Risk Check</b>.",
+            [
+                [InlineKeyboardButton("▶️ Open Practice Trade Log", callback_data="run:paper")],
+                [InlineKeyboardButton("⬅️ Day-Trading Studio", callback_data="cmd:daytrade")],
+            ],
+        ),
+    }
+
+    if key in manuals:
+        text, rows = manuals[key]
+        await target_msg.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(rows),
+        )
+
+
 @authorized_only
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle interactive inline keyboard callbacks."""
@@ -1501,83 +1743,116 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         )
         return
 
-    if data == "cmd:indices":
+    if data == "menu:markets":
+        _set_awaiting(context, None)
+        await target_msg.reply_text(
+            "<b>🔍 Search &amp; Markets</b>\n\n"
+            "Check live NSE + BSE prices, Compare Today vs Yesterday, or read company news.\n"
+            "<i>Every button shows a quick how-to guide first before running:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_markets_menu_keyboard(),
+        )
+        return
+
+    if data == "menu:invest":
+        _set_awaiting(context, None)
+        await target_msg.reply_text(
+            "<b>📈 Predict &amp; Wealth Tools</b>\n\n"
+            "Forecast stock trends, pick strong sector stocks, check active IPOs, Gold/FD rates, and plan your money split.\n"
+            "<i>Tap any tool below to see its manual and run it:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_invest_menu_keyboard(),
+        )
+        return
+
+    if data == "menu:portfolio":
+        _set_awaiting(context, None)
+        await target_msg.reply_text(
+            "<b>💼 Portfolio &amp; Tax Tools</b>\n\n"
+            "Log your purchases, check live Profit/Loss, and calculate Indian capital gains tax.\n"
+            "<i>Tap any tool below to see its guide first:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_portfolio_menu_keyboard(is_owner=is_owner_user(user_id)),
+        )
+        return
+
+    if data == "menu:guide":
+        _set_awaiting(context, None)
+        await target_msg.reply_text(
+            "<b>📖 Quick Guide — How Arth-AI Works</b>\n\n"
+            "1️⃣ <b>Instant Price Check:</b> Just type any company name (like <code>Reliance</code> or <code>Tesla</code>) in chat to get NSE + BSE live prices.\n"
+            "2️⃣ <b>Manual Before Every Tool:</b> Clicking any menu function first explains <b>what it does</b> and <b>how to use it</b>, then lets you run it in one tap.\n"
+            "3️⃣ <b>Day-Trading Studio:</b> Follow Steps 1→5 (Scan → Plan Stop/Target → 10k Time Machine → Risk Check → Alerts).\n"
+            "4️⃣ <b>Private Family Accounts:</b> Your portfolio, alerts, and plans are isolated per Telegram user.\n\n"
+            "<i>Need to reset anytime? Send <code>/start</code> or tap Main Menu below.</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_main_menu_keyboard(),
+        )
+        return
+
+    if data.startswith("guide:"):
+        fn_key = data.split(":", 1)[1]
+        await _send_function_manual(target_msg, fn_key, context, user_id=user_id)
+        return
+
+    if data in {"cmd:indices", "run:indices"}:
         _set_awaiting(context, None)
         await _execute_indices(target_msg)
         return
 
-    if data == "cmd:trends":
+    if data in {"cmd:trends", "run:trends"}:
         _set_awaiting(context, None)
         await _execute_trends(target_msg)
         return
 
-    if data == "cmd:ipo":
+    if data in {"cmd:ipo", "run:ipo"}:
         _set_awaiting(context, None)
         await _execute_ipo(target_msg)
         return
 
-    if data == "cmd:rates":
+    if data in {"cmd:rates", "run:rates"}:
         _set_awaiting(context, None)
         await _execute_rates(target_msg)
         return
 
-    if data == "cmd:portfolio":
+    if data in {"cmd:portfolio", "run:portfolio"}:
         _set_awaiting(context, None)
         await _execute_portfolio(target_msg, user_id=user_id)
         return
 
-    if data == "prompt:search":
-        _set_awaiting(context, "search")
+    if data == "run:users":
+        _set_awaiting(context, None)
+        if not is_owner_user(user_id):
+            await target_msg.reply_text("⛔ Only the bot owner can view authorized family users.")
+            return
+        users = await asyncio.to_thread(get_all_authorized_users)
+        lines = [f"<b>👥 Authorized Family Users ({len(users)})</b>\n"]
+        for u in users:
+            tag = "👑 Owner" if u["is_owner"] else _esc(u["label"])
+            lines.append(f"• <b>{tag}</b> — ID: <code>{u['user_id']}</code>")
+        lines.append("\n• Add: <code>/allow &lt;id&gt; Father</code>\n• Remove: <code>/revoke &lt;id&gt;</code>")
+        await target_msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_portfolio_menu_keyboard(is_owner=True))
+        return
+
+    if data == "run:rules":
+        _set_awaiting(context, None)
+        cfg = await asyncio.to_thread(get_or_create_trader_config, user_id)
         await target_msg.reply_text(
-            _search_usage_text(),
+            "<b>⚙️ Your Day-Trader Risk Rules</b>\n\n"
+            f"• <b>India:</b> Budget ₹{cfg.budget_inr:,.0f} | Max Loss/Trade ₹{cfg.max_loss_inr:,.0f}\n"
+            f"• <b>US:</b> Budget ${cfg.budget_usd:,.0f} | Max Loss/Trade ${cfg.max_loss_usd:,.0f}\n"
+            f"• Cash Buffer: {cfg.cash_buffer_pct:.0f}% | Max Position: {cfg.max_position_pct:.0f}% | Min R:R: {cfg.min_reward_risk:.1f}\n\n"
+            "<b>Change limits anytime:</b>\n"
+            "• <code>/rules IN 100000 1500</code>\n"
+            "• <code>/rules US 5000 50</code>",
             parse_mode=ParseMode.HTML,
-            reply_markup=_search_help_markup(),
+            reply_markup=_daytrade_hub_keyboard(),
         )
         return
 
-    if data == "prompt:predict":
-        _set_awaiting(context, "predict")
-        await target_msg.reply_text(
-            _predict_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_predict_help_markup(),
-        )
-        return
-
-    if data == "prompt:screen":
-        _set_awaiting(context, "screen")
-        await target_msg.reply_text(
-            _screen_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_screen_help_markup(),
-        )
-        return
-
-    if data == "prompt:allocate":
-        _set_awaiting(context, "allocate")
-        await target_msg.reply_text(
-            _allocate_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_allocate_help_markup(),
-        )
-        return
-
-    if data == "prompt:buy":
-        _set_awaiting(context, "buy")
-        await target_msg.reply_text(
-            _buy_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_back_to_menu_keyboard(),
-        )
-        return
-
-    if data == "prompt:tax":
-        _set_awaiting(context, "tax")
-        await target_msg.reply_text(
-            _tax_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_tax_help_markup(),
-        )
+    if data.startswith("prompt:"):
+        fn_key = data.split(":", 1)[1]
+        await _send_function_manual(target_msg, fn_key, context, user_id=user_id)
         return
 
     if data.startswith("run:search:"):
@@ -1639,76 +1914,9 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await _execute_risk_check(target_msg, [], user_id=user_id)
         return
 
-    if data == "cmd:paper":
+    if data in {"cmd:paper", "run:paper"}:
         _set_awaiting(context, None)
         await _execute_paper_ledger(target_msg, user_id=user_id)
-        return
-
-    if data == "prompt:tradeplan":
-        _set_awaiting(context, "tradeplan")
-        await target_msg.reply_text(
-            _tradeplan_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_tradeplan_help_markup(),
-        )
-        return
-
-    if data == "prompt:timemachine":
-        _set_awaiting(context, "timemachine")
-        await target_msg.reply_text(
-            _timemachine_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_timemachine_help_markup(),
-        )
-        return
-
-    if data == "prompt:alert":
-        _set_awaiting(context, "alert")
-        await target_msg.reply_text(
-            _alert_usage_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_alert_help_markup(),
-        )
-        return
-
-    if data == "prompt:daynews":
-        _set_awaiting(context, "daynews")
-        await target_msg.reply_text(
-            "<b>📰 Ticker News &amp; Intraday Move</b>\n\n"
-            "<b>Example:</b> <code>/daynews RELIANCE</code> or <code>/daynews TSLA</code>\n"
-            "<i>Reply with any symbol or company ticker:</i>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=_back_to_menu_keyboard(
-                [
-                    [
-                        InlineKeyboardButton("RELIANCE.NS", callback_data="run:daynews:RELIANCE.NS"),
-                        InlineKeyboardButton("TCS.NS", callback_data="run:daynews:TCS.NS"),
-                        InlineKeyboardButton("TSLA", callback_data="run:daynews:TSLA"),
-                    ]
-                ]
-            ),
-        )
-        return
-
-    if data == "prompt:earnings":
-        _set_awaiting(context, "earnings")
-        await target_msg.reply_text(
-            "<b>🏛️ US SEC Earnings Analyst &amp; Congress Tracker</b>\n\n"
-            "• US 10-Q/10-K SEC XBRL: <code>/earnings TSLA</code> or <code>/earnings NVDA</code>\n"
-            "• House STOCK Act PTRs: <code>/pelosi</code> or <code>/pelosi Pelosi</code>\n\n"
-            "<i>Tap a button below or reply with a US ticker:</i>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=_back_to_menu_keyboard(
-                [
-                    [
-                        InlineKeyboardButton("TSLA Earnings", callback_data="run:earnings:TSLA"),
-                        InlineKeyboardButton("NVDA Earnings", callback_data="run:earnings:NVDA"),
-                        InlineKeyboardButton("AAPL Earnings", callback_data="run:earnings:AAPL"),
-                    ],
-                    [InlineKeyboardButton("🏛️ Track Pelosi PTRs", callback_data="run:pelosi")],
-                ]
-            ),
-        )
         return
 
     if data.startswith("run:scan:"):
@@ -1726,13 +1934,13 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if data.startswith("run:tm:"):
         _set_awaiting(context, None)
         sym = data.split(":", 2)[2]
-        await _execute_timemachine(target_msg, [sym], user_id=user_id)
+        await _execute_timemachine(target_msg, [sym] if sym else [], user_id=user_id)
         return
 
     if data.startswith("run:risk:"):
         _set_awaiting(context, None)
         sym = data.split(":", 2)[2]
-        await _execute_risk_check(target_msg, [sym], user_id=user_id)
+        await _execute_risk_check(target_msg, [sym] if sym else [], user_id=user_id)
         return
 
     if data.startswith("run:alertplan:"):
@@ -1782,24 +1990,20 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 def _daytrade_hub_keyboard(active_sym: Optional[str] = None) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton("🇮🇳 Scan India Setups", callback_data="run:scan:india"),
-            InlineKeyboardButton("🇺🇸 Scan US Setups", callback_data="run:scan:us"),
+            InlineKeyboardButton("1️⃣ Scan Moving Stocks", callback_data="guide:scan"),
+            InlineKeyboardButton("2️⃣ Plan Entry & Stop", callback_data="guide:tradeplan"),
         ],
         [
-            InlineKeyboardButton("⚡ Intraday ORB Scan", callback_data="run:scan:orb"),
-            InlineKeyboardButton("📐 Plan Entry & Exit", callback_data="prompt:tradeplan"),
+            InlineKeyboardButton("3️⃣ Test Odds (10K)", callback_data="guide:timemachine"),
+            InlineKeyboardButton("4️⃣ Size & Risk Check", callback_data="guide:risk"),
         ],
         [
-            InlineKeyboardButton("⏳ Time Machine (10K)", callback_data="prompt:timemachine"),
-            InlineKeyboardButton("⚖️ Size & Risk Check", callback_data="cmd:risk"),
+            InlineKeyboardButton("5️⃣ Price Alerts", callback_data="guide:alert"),
+            InlineKeyboardButton("📝 Practice Trade Log", callback_data="guide:paper"),
         ],
         [
-            InlineKeyboardButton("🔔 Price Alerts", callback_data="prompt:alert"),
-            InlineKeyboardButton("📝 Paper Ledger", callback_data="cmd:paper"),
-        ],
-        [
-            InlineKeyboardButton("📰 Ticker News", callback_data="prompt:daynews"),
-            InlineKeyboardButton("🏛️ SEC / Pelosi", callback_data="prompt:earnings"),
+            InlineKeyboardButton("📰 Ticker News", callback_data="guide:daynews"),
+            InlineKeyboardButton("🏛️ Earnings & Pelosi", callback_data="guide:research"),
         ],
     ]
     if active_sym:
@@ -1807,8 +2011,8 @@ def _daytrade_hub_keyboard(active_sym: Optional[str] = None) -> InlineKeyboardMa
         rows.insert(
             0,
             [
-                InlineKeyboardButton(f"⏳ Time Machine {safe}", callback_data=f"run:tm:{active_sym[:24]}"),
-                InlineKeyboardButton(f"⚖️ Check {safe}", callback_data=f"run:risk:{active_sym[:24]}"),
+                InlineKeyboardButton(f"▶️ Test {safe} (Time Machine)", callback_data=f"run:tm:{active_sym[:24]}"),
+                InlineKeyboardButton(f"▶️ Check {safe} Risk", callback_data=f"run:risk:{active_sym[:24]}"),
             ],
         )
     return _back_to_menu_keyboard(rows)
@@ -1816,14 +2020,17 @@ def _daytrade_hub_keyboard(active_sym: Optional[str] = None) -> InlineKeyboardMa
 
 def _tradeplan_usage_text() -> str:
     return (
-        "<b>📐 Entry Timer &amp; Exit Planner</b>\n\n"
-        "Checks the 15-min Opening Range breakout and calculates Stop Loss &amp; Target (1R/2R).\n\n"
-        "<b>Examples:</b>\n"
-        "• <code>/tradeplan RELIANCE</code> (or-mid stop, 2R target)\n"
-        "• <code>/tradeplan TCS or-low 2R</code>\n"
-        "• <code>/tradeplan TSLA pct:1.5 1.5R</code>\n"
-        "• <code>/tradeplan NVDA atr:1.5 2R</code>\n\n"
-        "<i>Tap a quick stock below or reply with a ticker (e.g.</i> <code>INFY or-mid 2R</code><i>):</i>"
+        "<b>2️⃣ Plan Entry, Stop-Loss &amp; Target</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Checks the stock's first 15 minutes of trading (Opening Range) and automatically picks:\n"
+        "• <b>Entry Price:</b> Where momentum confirms\n"
+        "• <b>Stop-Loss:</b> Price to exit if trade goes wrong (protects your money)\n"
+        "• <b>Target (2R):</b> Profit target equal to 2× your stop-loss distance\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "Tap a stock below, or type <code>SYMBOL [stop_rule] [target]</code>\n"
+        "• <code>RELIANCE</code> (safe default: midpoint stop, 2× target)\n"
+        "• <code>TSLA pct:1.5 2R</code> (1.5% stop below entry)\n\n"
+        "<i>👇 Pick a stock below or reply with a ticker:</i>"
     )
 
 
@@ -1840,26 +2047,29 @@ def _tradeplan_help_markup() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("NVDA", callback_data="run:tradeplan:NVDA"),
                 InlineKeyboardButton("AAPL", callback_data="run:tradeplan:AAPL"),
             ],
+            [InlineKeyboardButton("⬅️ Day-Trading Studio", callback_data="cmd:daytrade")],
         ]
     )
 
 
 def _timemachine_usage_text() -> str:
     return (
-        "<b>⏳ Time Machine — 10,000-Replay Simulator</b>\n\n"
-        "Replays 10,000 intraday sessions from the stock's last 60 days of 5m bars plus "
-        "actual historical rule backtests before you risk a rupee or dollar.\n\n"
-        "<b>Examples:</b>\n"
-        "• <code>/timemachine RELIANCE</code>\n"
-        "• <code>/timemachine TSLA</code>\n"
-        "• Or run <code>/timemachine</code> alone to test your latest <code>/tradeplan</code>\n\n"
-        "<i>Tap a stock below or reply with a ticker:</i>"
+        "<b>3️⃣ Time Machine — Test Your Trade Odds</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Replays your trade plan <b>10,000 times</b> using the stock's actual last 60 days of 5-minute moves, then sends a fan chart showing:\n"
+        "• <b>Target First %:</b> How often profit target hit before stop-loss\n"
+        "• <b>Stop First %:</b> How often stop-loss hit first\n"
+        "• <b>Real History:</b> What happened on actual past breakouts\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "Tap <b>Test Active Plan</b> or any stock below, or type <code>RELIANCE</code> / <code>TSLA</code>.\n\n"
+        "<i>👇 Choose a stock below to run 10,000 replays:</i>"
     )
 
 
 def _timemachine_help_markup() -> InlineKeyboardMarkup:
     return _back_to_menu_keyboard(
         [
+            [InlineKeyboardButton("▶️ Test My Saved Active Plan", callback_data="run:tm:")],
             [
                 InlineKeyboardButton("⏳ RELIANCE.NS", callback_data="run:tm:RELIANCE.NS"),
                 InlineKeyboardButton("⏳ TCS.NS", callback_data="run:tm:TCS.NS"),
@@ -1868,21 +2078,22 @@ def _timemachine_help_markup() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("⏳ TSLA", callback_data="run:tm:TSLA"),
                 InlineKeyboardButton("⏳ NVDA", callback_data="run:tm:NVDA"),
             ],
+            [InlineKeyboardButton("⬅️ Day-Trading Studio", callback_data="cmd:daytrade")],
         ]
     )
 
 
 def _alert_usage_text() -> str:
     return (
-        "<b>🔔 Live Price, Stop &amp; Target Alerts</b>\n\n"
-        "Checked automatically during market hours and pushed here once when triggered.\n\n"
-        "<b>Examples:</b>\n"
-        "• <code>/alert RELIANCE 1250</code> (auto stop/target vs CMP)\n"
-        "• <code>/alert TSLA stop 355</code> or <code>/alert NVDA target 150</code>\n"
-        "• <code>/alert INFY pct:3</code> (±3% move from prev close)\n"
-        "• <code>/alert plan</code> (add Stop &amp; Target from active /tradeplan)\n"
-        "• <code>/alert list</code>  |  <code>/alert clear</code>\n\n"
-        "<i>Tap an action below or reply directly with an alert rule:</i>"
+        "<b>5️⃣ Live Price, Stop &amp; Target Alerts</b>\n\n"
+        "<b>📘 What it does:</b>\n"
+        "Watches live prices automatically during India &amp; US market hours and sends you a message once when your price, stop-loss, or target is reached.\n\n"
+        "<b>🛠 How to use:</b>\n"
+        "• <code>RELIANCE 1250</code> — Alert when Reliance hits ₹1,250\n"
+        "• <code>TSLA stop 355</code> or <code>NVDA target 150</code>\n"
+        "• <code>INFY pct:3</code> — Alert on ±3% move\n"
+        "• Or tap <b>Alert Active Plan</b> to auto-watch your Stop &amp; Target\n\n"
+        "<i>👇 Tap an option below or reply with an alert rule:</i>"
     )
 
 
@@ -1891,7 +2102,7 @@ def _alert_help_markup() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("📌 Alert Active Plan", callback_data="run:alertplan:"),
-                InlineKeyboardButton("📋 View Alerts", callback_data="run:alertlist"),
+                InlineKeyboardButton("📋 View My Alerts", callback_data="run:alertlist"),
             ],
             [
                 InlineKeyboardButton("🧹 Clear All Alerts", callback_data="run:alertclear"),
@@ -1909,22 +2120,27 @@ async def _execute_daytrade_hub(target_msg: Message, user_id: Optional[int] = No
     us_icon = "🟢" if clock["us_open"] else "🔴"
     lines = [
         "<b>⚡ Arth-AI Day-Trader Hub</b>",
-        "<i>Scan setups → Plan entry/stop/target → 10,000-replay Time Machine → Size &amp; Risk Gate → Paper / Alerts</i>\n",
-        f"{in_icon} <b>India (NSE/BSE):</b> {_esc(clock['india_status'])}",
-        f"{us_icon} <b>US (Nasdaq/NYSE):</b> {_esc(clock['us_status'])}\n",
-        f"💼 <b>Risk Rules:</b> India Budget ₹{cfg.budget_inr:,.0f} (Max Risk ₹{cfg.max_loss_inr:,.0f}/trade) | "
-        f"US Budget ${cfg.budget_usd:,.0f} (Max Risk ${cfg.max_loss_usd:,.0f}/trade)",
-        f"🔔 <b>Active Alerts:</b> {len(alerts)}",
+        "<i>Follow Steps 1→5 below. Every button explains how it works before running!</i>\n",
+        f"{in_icon} <b>India Market:</b> {_esc(clock['india_status'])}",
+        f"{us_icon} <b>US Market:</b> {_esc(clock['us_status'])}\n",
+        "<b>Simple 5-Step Flow:</b>",
+        "1️⃣ <b>Scan Stocks</b> — Spot stocks moving or breaking out today",
+        "2️⃣ <b>Plan Trade</b> — Auto-calculate Entry, Stop-Loss &amp; Profit Target",
+        "3️⃣ <b>Test Odds</b> — Run 10,000 Time Machine simulations before risking money",
+        "4️⃣ <b>Check Risk</b> — Compute safe share quantity within your budget",
+        "5️⃣ <b>Price Alerts</b> — Get notified here when Stop or Target hits\n",
+        f"💼 <b>Limits:</b> India Max Loss ₹{cfg.max_loss_inr:,.0f} (Budget ₹{cfg.budget_inr:,.0f}) | "
+        f"US Max Loss ${cfg.max_loss_usd:,.0f} (Budget ${cfg.budget_usd:,.0f}) | 🔔 Alerts: {len(alerts)}",
     ]
     active_sym: Optional[str] = None
     if plan is not None:
         active_sym = plan.symbol
         cur = currency_symbol_for_ticker(plan.symbol)
         lines.append(
-            f"📐 <b>Active Plan:</b> <code>{_esc(plan.symbol)}</code> Entry {cur} {plan.entry_price:,.2f} | "
-            f"Stop {cur} {plan.stop_price:,.2f} | Target {cur} {plan.target_price:,.2f} ({plan.reward_risk:.2f}R)"
+            f"📌 <b>Active Plan:</b> <code>{_esc(plan.symbol)}</code> Entry {cur} {plan.entry_price:,.2f} | "
+            f"Stop {cur} {plan.stop_price:,.2f} | Target {cur} {plan.target_price:,.2f} ({plan.reward_risk:.2f}×)"
         )
-    lines.append("\n<i>Not financial advice. Paper trading &amp; simulation workflow only.</i>")
+    lines.append("\n<i>Not financial advice. Simulation &amp; practice trading workflow only.</i>")
     await target_msg.reply_text(
         "\n".join(lines),
         parse_mode=ParseMode.HTML,

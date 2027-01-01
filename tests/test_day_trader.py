@@ -259,3 +259,123 @@ def test_daytrade_telegram_handlers_end_to_end(isolated_db, authorized_user, mon
     upd_al, _ = _mk_upd()
     asyncio.run(handlers.alert_command(upd_al, SimpleNamespace(args=["plan"], user_data={})))
     assert len(database.get_active_price_alerts(uid)) == 2
+
+
+def test_simplified_menus_and_manual_first_callbacks(isolated_db, authorized_user, monkeypatch):
+    uid = authorized_user
+    in_spec = day_trader.market_spec("RELIANCE.NS")
+    sessions = _make_synthetic_sessions(spec=in_spec, n_days=22, base_price=1200.0)
+    monkeypatch.setattr(day_trader, "fetch_5m_sessions", lambda sym, range_str="5d": (sessions, in_spec, "mock"))
+    monkeypatch.setattr(handlers, "fetch_live_price", lambda sym: (1254.0, 1240.0, "mock"))
+    monkeypatch.setattr(day_trader, "fetch_live_price", lambda sym: (1254.0, 1240.0, "mock"))
+
+    def _collect_callbacks(markup) -> list[str]:
+        if markup is None:
+            return []
+        return [
+            btn.callback_data
+            for row in getattr(markup, "inline_keyboard", [])
+            for btn in row
+            if getattr(btn, "callback_data", None)
+        ]
+
+    def _mk_cb(data: str):
+        status_msg = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        cb_msg = SimpleNamespace(
+            reply_text=AsyncMock(return_value=status_msg),
+            reply_photo=AsyncMock(),
+            edit_text=AsyncMock(),
+            chat_id=uid,
+        )
+        query = SimpleNamespace(
+            id="cb-1",
+            data=data,
+            from_user=SimpleNamespace(id=uid, first_name="Test"),
+            message=cb_msg,
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=uid, first_name="Test"),
+            effective_chat=SimpleNamespace(id=uid),
+            effective_message=cb_msg,
+            callback_query=query,
+        )
+        return upd, query, cb_msg, status_msg
+
+    def _run_cb(data: str):
+        upd, query, cb_msg, status_msg = _mk_cb(data)
+        asyncio.run(handlers.button_callback_handler(upd, SimpleNamespace(args=[], user_data={})))
+        if query.edit_message_text.await_count:
+            call = query.edit_message_text.call_args
+            text = call.args[0] if call.args else call.kwargs.get("text", "")
+            markup = call.kwargs.get("reply_markup")
+            return text, _collect_callbacks(markup)
+        if status_msg.edit_text.await_count:
+            call = status_msg.edit_text.call_args
+            text = call.args[0] if call.args else call.kwargs.get("text", "")
+            markup = call.kwargs.get("reply_markup")
+            return text, _collect_callbacks(markup)
+        if cb_msg.reply_text.await_count:
+            call = cb_msg.reply_text.call_args
+            text = call.args[0] if call.args else call.kwargs.get("text", "")
+            markup = call.kwargs.get("reply_markup")
+            return text, _collect_callbacks(markup)
+        if cb_msg.reply_photo.await_count:
+            call = cb_msg.reply_photo.call_args
+            text = call.kwargs.get("caption", "")
+            markup = call.kwargs.get("reply_markup")
+            return text, _collect_callbacks(markup)
+        raise AssertionError(f"Callback {data!r} produced no response")
+
+    # 1. /start stays concise and preserves compatibility strings
+    start_msg = SimpleNamespace(reply_text=AsyncMock())
+    start_upd = SimpleNamespace(
+        effective_user=SimpleNamespace(id=uid, first_name="Test"),
+        effective_message=start_msg,
+    )
+    asyncio.run(handlers.start_command(start_upd, SimpleNamespace(args=[], user_data={})))
+    start_call = start_msg.reply_text.call_args
+    start_text = start_call.args[0]
+    start_cbs = _collect_callbacks(start_call.kwargs.get("reply_markup"))
+    assert "/predict TCS" in start_text
+    assert "Database:" not in start_text
+    assert "Connected (" not in start_text
+    assert {"menu:markets", "menu:invest", "menu:portfolio", "menu:guide"}.issubset(set(start_cbs))
+
+    # 2. Submenus & Day-Trader Studio route feature buttons through guide:*
+    markets_text, markets_cbs = _run_cb("menu:markets")
+    assert markets_text and any(cb.startswith("guide:") for cb in markets_cbs)
+
+    invest_text, invest_cbs = _run_cb("menu:invest")
+    assert invest_text and any(cb.startswith("guide:") for cb in invest_cbs)
+
+    portfolio_text, portfolio_cbs = _run_cb("menu:portfolio")
+    assert portfolio_text and any(cb.startswith("guide:") for cb in portfolio_cbs)
+
+    guide_text, _ = _run_cb("menu:guide")
+    assert "How" in guide_text or "Guide" in guide_text or "What" in guide_text
+
+    hub_text, hub_cbs = _run_cb("cmd:daytrade")
+    assert "Day-Trader Hub" in hub_text
+    assert any(cb == "guide:scan" for cb in hub_cbs)
+    assert any(cb == "guide:tradeplan" for cb in hub_cbs)
+
+    # 3. Every guide:* callback shows a plain-English manual first ("What it does" + "How to use")
+    for fn in ("indices", "scan", "tradeplan", "timemachine", "risk", "alert", "paper", "predict", "search"):
+        manual_text, manual_cbs = _run_cb(f"guide:{fn}")
+        assert "What it does" in manual_text, f"Missing 'What it does' for guide:{fn}"
+        assert "How to use" in manual_text, f"Missing 'How to use' for guide:{fn}"
+        if fn == "indices":
+            assert "run:indices" in manual_cbs
+        elif fn == "scan":
+            assert any(cb.startswith("run:scan:") for cb in manual_cbs)
+
+    # 4. Action run:* callbacks execute after the manual
+    rules_text, _ = _run_cb("run:rules")
+    assert rules_text
+    paper_text, _ = _run_cb("run:paper")
+    assert paper_text
+    plan_text, _ = _run_cb("run:tradeplan:RELIANCE.NS")
+    assert "RELIANCE.NS" in plan_text
+
