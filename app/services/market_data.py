@@ -1096,6 +1096,34 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
             except Exception:
                 name = norm_sym
 
+    history_tail = df.tail(22)
+    history: list[dict[str, Any]] = []
+    for idx_ts, row in history_tail.iterrows():
+        c_val = round(float(row["Close"]), 2)
+        o_val = round(float(row.get("Open", c_val)), 2)
+        h_val = round(float(row.get("High", max(o_val, c_val))), 2)
+        l_val = round(float(row.get("Low", min(o_val, c_val))), 2)
+        history.append(
+            {
+                "date": idx_ts.strftime("%Y-%m-%d"),
+                "open": o_val,
+                "high": h_val,
+                "low": l_val,
+                "close": c_val,
+            }
+        )
+    if len(history) == 1 and prev_close:
+        history.insert(
+            0,
+            {
+                "date": prev_date,
+                "open": prev_open,
+                "high": prev_high,
+                "low": prev_low,
+                "close": prev_close,
+            },
+        )
+
     return {
         "symbol": norm_sym,
         "name": name,
@@ -1124,6 +1152,7 @@ def fetch_company_quote_comparison(symbol: str, display_name: Optional[str] = No
         "week_points_change": week_points_change,
         "week_pct_change": week_pct_change,
         "comparison_summary": comparison_summary,
+        "history": history,
         "cache_source": src,
     }
 

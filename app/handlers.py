@@ -45,7 +45,13 @@ from app.database import (
 )
 from app.services.charts import (
     generate_allocation_donut_chart,
+    generate_daytrade_plan_animation_gif,
+    generate_growth_fall_animation_gif,
+    generate_growth_fall_chart,
+    generate_predict_animation_gif,
     generate_price_forecast_chart,
+    generate_scanner_green_red_animation_gif,
+    generate_timemachine_animation_gif,
     generate_timemachine_fan_chart,
 )
 from app.services.day_trader import (
@@ -92,6 +98,25 @@ logger = logging.getLogger(__name__)
 def _esc(value: Any) -> str:
     """Escape dynamic strings safely for Telegram HTML parse mode."""
     return html.escape(str(value))
+
+
+async def _send_animation_safe(
+    target_msg: Message,
+    anim_buf: Any,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> bool:
+    """Send an in-memory GIF animation if the Message implementation supports reply_animation."""
+    reply_anim = getattr(target_msg, "reply_animation", None)
+    if not callable(reply_anim):
+        return False
+    await reply_anim(
+        animation=anim_buf,
+        caption=caption[:1020],
+        parse_mode=ParseMode.HTML,
+        reply_markup=reply_markup,
+    )
+    return True
 
 
 def _set_awaiting(context: ContextTypes.DEFAULT_TYPE, mode: Optional[str]) -> None:
@@ -416,9 +441,10 @@ async def _execute_predict(target_msg: Message, raw_ticker: str) -> None:
         markup = _back_to_menu_keyboard(
             [
                 [
+                    InlineKeyboardButton("🎬 Growth/Fall GIF", callback_data=f"anim:predict:{safe_sym}"),
                     InlineKeyboardButton("🔄 Refresh", callback_data=f"run:predict:{safe_sym}"),
-                    InlineKeyboardButton("🔮 Another Stock", callback_data="prompt:predict"),
-                ]
+                ],
+                [InlineKeyboardButton("🔮 Another Stock", callback_data="prompt:predict")],
             ]
         )
 
@@ -428,6 +454,28 @@ async def _execute_predict(target_msg: Message, raw_ticker: str) -> None:
             parse_mode=ParseMode.HTML,
             reply_markup=markup,
         )
+        try:
+            if callable(getattr(target_msg, "reply_animation", None)):
+                anim_buf = await asyncio.to_thread(
+                    generate_predict_animation_gif,
+                    symbol=analysis["symbol"],
+                    dates=analysis["chart_data"]["dates"],
+                    closes=analysis["chart_data"]["closes"],
+                    forecast_dates=analysis["chart_data"]["forecast_dates"],
+                    forecast_prices=analysis["chart_data"]["forecast_prices"],
+                    signal=analysis["signal"],
+                    current_price=analysis["current_price"],
+                    target_price=analysis["target_15d"],
+                    currency=analysis["currency"],
+                )
+                arrow = "🟢" if analysis["upside_pct"] >= 0 else "🔴"
+                anim_caption = (
+                    f"🎬 <b>15D Growth/Fall Forecast Animation — {_esc(analysis['symbol'])}</b>\n"
+                    f"{arrow} CMP: {cur} {analysis['current_price']:,.2f} → Target: {cur} {analysis['target_15d']:,.2f} ({analysis['upside_pct']:+.2f}%)"
+                )
+                await _send_animation_safe(target_msg, anim_buf, anim_caption)
+        except Exception as anim_exc:
+            logger.debug("Predict animation skipped for %s: %s", safe_sym, anim_exc)
         await status_msg.delete()
     except Exception as exc:
         logger.exception("/predict failed for %s", raw_ticker)
@@ -1363,8 +1411,14 @@ def _format_company_comparison_message(
     safe_sym = sym[:24]
     extra_buttons.append(
         [
+            InlineKeyboardButton("🟢🔴 Green/Red Graph", callback_data=f"chart:search:{safe_sym}"),
+            InlineKeyboardButton("🎬 Growth/Fall GIF", callback_data=f"anim:search:{safe_sym}"),
+        ]
+    )
+    extra_buttons.append(
+        [
             InlineKeyboardButton(f"📐 Plan {safe_sym[:14]}", callback_data=f"run:tradeplan:{safe_sym}"),
-            InlineKeyboardButton(f"⏳ Time Machine", callback_data=f"run:tm:{safe_sym}"),
+            InlineKeyboardButton("⏳ Time Machine", callback_data=f"run:tm:{safe_sym}"),
         ]
     )
     extra_buttons.append(
@@ -1438,6 +1492,28 @@ async def indices_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await _execute_indices(update.effective_message)
 
 
+async def _send_search_growth_fall_media(
+    target_msg: Message,
+    primary: dict[str, Any],
+    exchange_twin: Optional[dict[str, Any]] = None,
+) -> None:
+    """Send animated Growth & Fall GIF when comparison history is available."""
+    if not primary.get("history") or not callable(getattr(target_msg, "reply_animation", None)):
+        return
+    try:
+        anim_buf = await asyncio.to_thread(generate_growth_fall_animation_gif, primary, exchange_twin)
+        pts = float(primary.get("points_change") or 0.0)
+        pct = float(primary.get("pct_change") or 0.0)
+        dot = "🟢" if pts >= 0 else "🔴"
+        caption = (
+            f"🎬 <b>Growth &amp; Fall Animation — {_esc(primary['symbol'])}</b>\n"
+            f"{dot} Move: <b>{pts:+,.2f} pts ({pct:+.2f}%)</b>  |  <i>{_esc(primary.get('comparison_summary', ''))}</i>"
+        )
+        await _send_animation_safe(target_msg, anim_buf, caption)
+    except Exception as exc:
+        logger.debug("Search animation skipped for %s: %s", primary.get("symbol"), exc)
+
+
 async def _execute_search(target_msg: Message, query: str) -> None:
     status_msg = await target_msg.reply_text(
         f"🔎 Searching NSE &amp; BSE quotes matching <b>{_esc(query)}</b>...",
@@ -1450,6 +1526,7 @@ async def _execute_search(target_msg: Message, query: str) -> None:
         others = data["matches"][1:]
         text, markup = _format_company_comparison_message(primary, others, exchange_twin=exchange_twin)
         await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        await _send_search_growth_fall_media(target_msg, primary, exchange_twin=exchange_twin)
     except Exception as exc:
         logger.exception("/search failed for %s", query)
         await status_msg.edit_text(
@@ -1467,12 +1544,15 @@ async def _execute_view_symbol(target_msg: Message, symbol: str) -> None:
     )
     try:
         bundle = await asyncio.to_thread(fetch_company_with_exchange_twin, symbol)
+        primary = bundle["primary"]
+        exchange_twin = bundle.get("exchange_twin")
         text, markup = _format_company_comparison_message(
-            bundle["primary"],
+            primary,
             None,
-            exchange_twin=bundle.get("exchange_twin"),
+            exchange_twin=exchange_twin,
         )
         await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        await _send_search_growth_fall_media(target_msg, primary, exchange_twin=exchange_twin)
     except Exception as exc:
         logger.exception("view:search failed for %s", symbol)
         await status_msg.edit_text(
@@ -2087,6 +2167,130 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await _execute_view_symbol(target_msg, sym)
         return
 
+    if data.startswith("chart:search:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        wait_msg = await target_msg.reply_text(
+            f"📊 Rendering Green/Red Growth &amp; Fall graph for <b>{_esc(sym)}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            bundle = await asyncio.to_thread(fetch_company_with_exchange_twin, sym)
+            primary = bundle["primary"]
+            twin = bundle.get("exchange_twin")
+            chart_buf = await asyncio.to_thread(generate_growth_fall_chart, primary, twin)
+            pts = float(primary.get("points_change") or 0.0)
+            pct = float(primary.get("pct_change") or 0.0)
+            dot = "🟢" if pts >= 0 else "🔴"
+            safe_s = primary["symbol"][:24]
+            await target_msg.reply_photo(
+                photo=chart_buf,
+                caption=(
+                    f"{dot} <b>Green/Red Growth &amp; Fall Graph — {_esc(primary['symbol'])}</b>\n"
+                    f"Latest: <b>{_esc(format_price(primary['today_close'], primary['symbol']))}</b> "
+                    f"({pts:+,.2f} pts / {pct:+.2f}%)"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(
+                    [[InlineKeyboardButton("🎬 Watch Growth/Fall GIF", callback_data=f"anim:search:{safe_s}")]]
+                ),
+            )
+            await wait_msg.delete()
+        except Exception as exc:
+            await wait_msg.edit_text(f"❌ Could not draw graph: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        return
+
+    if data.startswith("anim:search:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        wait_msg = await target_msg.reply_text(
+            f"🎬 Generating Growth/Fall animation for <b>{_esc(sym)}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            bundle = await asyncio.to_thread(fetch_company_with_exchange_twin, sym)
+            primary = bundle["primary"]
+            twin = bundle.get("exchange_twin")
+            anim_buf = await asyncio.to_thread(generate_growth_fall_animation_gif, primary, twin)
+            pts = float(primary.get("points_change") or 0.0)
+            pct = float(primary.get("pct_change") or 0.0)
+            dot = "🟢" if pts >= 0 else "🔴"
+            safe_s = primary["symbol"][:24]
+            sent = await _send_animation_safe(
+                target_msg,
+                anim_buf,
+                f"🎬 <b>Growth &amp; Fall Animation — {_esc(primary['symbol'])}</b>\n"
+                f"{dot} {pts:+,.2f} pts ({pct:+.2f}%) | {_esc(primary.get('comparison_summary', ''))}",
+                reply_markup=_back_to_menu_keyboard(
+                    [[InlineKeyboardButton("🟢🔴 Static Green/Red Graph", callback_data=f"chart:search:{safe_s}")]]
+                ),
+            )
+            if not sent:
+                chart_buf = await asyncio.to_thread(generate_growth_fall_chart, primary, twin)
+                await target_msg.reply_photo(photo=chart_buf, caption=f"{dot} {_esc(primary['symbol'])}", parse_mode=ParseMode.HTML)
+            await wait_msg.delete()
+        except Exception as exc:
+            await wait_msg.edit_text(f"❌ Could not render animation: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        return
+
+    if data.startswith("anim:predict:"):
+        _set_awaiting(context, None)
+        ticker = data.split(":", 2)[2]
+        wait_msg = await target_msg.reply_text(
+            f"🎬 Generating 15D Growth/Fall animation for <b>{_esc(ticker)}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            analysis = await asyncio.to_thread(analyze_stock, ticker)
+            anim_buf = await asyncio.to_thread(
+                generate_predict_animation_gif,
+                symbol=analysis["symbol"],
+                dates=analysis["chart_data"]["dates"],
+                closes=analysis["chart_data"]["closes"],
+                forecast_dates=analysis["chart_data"]["forecast_dates"],
+                forecast_prices=analysis["chart_data"]["forecast_prices"],
+                signal=analysis["signal"],
+                current_price=analysis["current_price"],
+                target_price=analysis["target_15d"],
+                currency=analysis["currency"],
+            )
+            cur = _esc(analysis["currency"])
+            dot = "🟢" if analysis["upside_pct"] >= 0 else "🔴"
+            await _send_animation_safe(
+                target_msg,
+                anim_buf,
+                f"🎬 <b>15D Growth/Fall Forecast — {_esc(analysis['symbol'])}</b>\n"
+                f"{dot} CMP: {cur} {analysis['current_price']:,.2f} → Target: {cur} {analysis['target_15d']:,.2f} ({analysis['upside_pct']:+.2f}%)",
+                reply_markup=_back_to_menu_keyboard(),
+            )
+            await wait_msg.delete()
+        except Exception as exc:
+            await wait_msg.edit_text(f"❌ Forecast animation failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        return
+
+    if data.startswith("anim:plan:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        wait_msg = await target_msg.reply_text(
+            f"🎬 Generating Day-Trade Green/Red Candle animation for <b>{_esc(sym)}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            plan = await asyncio.to_thread(analyze_entry_and_build_plan, sym)
+            anim_buf = await asyncio.to_thread(generate_daytrade_plan_animation_gif, plan)
+            c = _esc(plan["currency"])
+            await _send_animation_safe(
+                target_msg,
+                anim_buf,
+                f"🎬 <b>Day-Trade Candles — {_esc(plan['symbol'])}</b>\n"
+                f"Entry {c} {plan['entry_price']:,.2f} | 🛑 Stop {c} {plan['stop_price']:,.2f} | 🎯 Target {c} {plan['target_price']:,.2f}",
+                reply_markup=_back_to_menu_keyboard(),
+            )
+            await wait_msg.delete()
+        except Exception as exc:
+            await wait_msg.edit_text(f"❌ Day-Trade animation failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+        return
+
     if data.startswith("run:predict:"):
         _set_awaiting(context, None)
         ticker = data.split(":", 2)[2]
@@ -2440,6 +2644,16 @@ async def _execute_scan(target_msg: Message, args: list[str]) -> None:
             parse_mode=ParseMode.HTML,
             reply_markup=_back_to_menu_keyboard(extra_rows),
         )
+        try:
+            if (res.get("hits") or res.get("top_movers")) and callable(getattr(target_msg, "reply_animation", None)):
+                scan_gif = await asyncio.to_thread(generate_scanner_green_red_animation_gif, res)
+                await _send_animation_safe(
+                    target_msg,
+                    scan_gif,
+                    f"🎬 <b>Day-Trade Green vs Red Movers — {_esc(res['scope'])}</b>",
+                )
+        except Exception as anim_exc:
+            logger.debug("Scanner animation skipped: %s", anim_exc)
     except Exception as exc:
         logger.exception("/scan failed")
         await status_msg.edit_text(
@@ -2467,11 +2681,14 @@ def _format_tradeplan_message(plan: dict[str, Any]) -> tuple[str, InlineKeyboard
     safe = sym[:24]
     buttons = [
         [
+            InlineKeyboardButton("🎬 Green/Red Candles GIF", callback_data=f"anim:plan:{safe}"),
             InlineKeyboardButton("⏳ Run Time Machine (10K)", callback_data=f"run:tm:{safe}"),
-            InlineKeyboardButton("⚖️ Size & Risk Check", callback_data=f"run:risk:{safe}"),
         ],
         [
+            InlineKeyboardButton("⚖️ Size & Risk Check", callback_data=f"run:risk:{safe}"),
             InlineKeyboardButton("🔔 Set Stop & Target Alerts", callback_data=f"run:alertplan:{safe}"),
+        ],
+        [
             InlineKeyboardButton("📰 Ticker News", callback_data=f"run:daynews:{safe}"),
         ],
     ]
@@ -2520,6 +2737,18 @@ async def _execute_tradeplan(target_msg: Message, args: list[str], user_id: Opti
         )
         text, markup = _format_tradeplan_message(plan)
         await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        try:
+            if plan.get("session_bars") and callable(getattr(target_msg, "reply_animation", None)):
+                dt_gif = await asyncio.to_thread(generate_daytrade_plan_animation_gif, plan)
+                c = _esc(plan["currency"])
+                await _send_animation_safe(
+                    target_msg,
+                    dt_gif,
+                    f"🎬 <b>Day-Trade Candles (Green/Red) — {_esc(plan['symbol'])}</b>\n"
+                    f"Entry {c} {plan['entry_price']:,.2f} | 🛑 Stop {c} {plan['stop_price']:,.2f} | 🎯 Target {c} {plan['target_price']:,.2f}",
+                )
+        except Exception as anim_exc:
+            logger.debug("Tradeplan animation skipped for %s: %s", plan.get("symbol"), anim_exc)
     except Exception as exc:
         logger.exception("/tradeplan failed for %s", raw_sym)
         await status_msg.edit_text(
@@ -2619,6 +2848,17 @@ async def _execute_timemachine(target_msg: Message, args: list[str], user_id: Op
             parse_mode=ParseMode.HTML,
             reply_markup=buttons,
         )
+        try:
+            if callable(getattr(target_msg, "reply_animation", None)):
+                tm_gif = await asyncio.to_thread(generate_timemachine_animation_gif, tm)
+                await _send_animation_safe(
+                    target_msg,
+                    tm_gif,
+                    f"🎬 <b>Time Machine Replay Race — {_esc(tm['symbol'])}</b>\n"
+                    f"🟢 Target First: {tm['target_first_pct']:.1f}%  |  🔴 Stop First: {tm['stop_first_pct']:.1f}%",
+                )
+        except Exception as anim_exc:
+            logger.debug("Time Machine animation skipped for %s: %s", safe, anim_exc)
         try:
             await status_msg.delete()
         except Exception:

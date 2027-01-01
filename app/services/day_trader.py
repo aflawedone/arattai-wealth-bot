@@ -654,6 +654,16 @@ def analyze_entry_and_build_plan(
         "reward_risk": reward_risk,
         "flat_by": spec.flat_by,
         "last_price": round(last_bar["close"], 2),
+        "session_bars": [
+            {
+                "time_label": b["time_label"],
+                "open": round(float(b["open"]), 2),
+                "high": round(float(b["high"]), 2),
+                "low": round(float(b["low"]), 2),
+                "close": round(float(b["close"]), 2),
+            }
+            for b in bars
+        ],
         "cache_source": cache_src,
     }
 

@@ -414,3 +414,164 @@ def test_simplified_menus_and_manual_first_callbacks(isolated_db, authorized_use
     assert "RELIANCE.NS" in plan_text
 
 
+def test_search_predict_and_daytrade_animations_end_to_end(isolated_db, authorized_user, monkeypatch):
+    from PIL import Image
+
+    uid = authorized_user
+    in_spec = day_trader.market_spec("RELIANCE.NS")
+    sessions = _make_synthetic_sessions(spec=in_spec, n_days=22, base_price=1200.0)
+    monkeypatch.setattr(day_trader, "fetch_5m_sessions", lambda sym, range_str="5d": (sessions, in_spec, "mock"))
+    monkeypatch.setattr(handlers, "fetch_live_price", lambda sym: (1254.0, 1240.0, "mock"))
+    monkeypatch.setattr(day_trader, "fetch_live_price", lambda sym: (1254.0, 1240.0, "mock"))
+
+    history = [
+        {
+            "date": f"2026-12-{10 + i:02d}",
+            "open": 1220.0 + i * 2.0,
+            "high": 1230.0 + i * 2.0,
+            "low": 1215.0 + i * 2.0,
+            "close": 1224.0 + i * 2.5 + ((-1) ** i) * 4.0,
+        }
+        for i in range(10)
+    ]
+    comp_primary = {
+        "symbol": "RELIANCE.NS",
+        "name": "Reliance Industries",
+        "currency": "Rs",
+        "status": "Growth",
+        "today_date": "2026-12-19",
+        "today_open": 1242.0,
+        "today_high": 1256.0,
+        "today_low": 1240.0,
+        "today_close": 1254.0,
+        "prev_has_ohlc": True,
+        "prev_date": "2026-12-18",
+        "prev_open": 1235.0,
+        "prev_high": 1245.0,
+        "prev_low": 1230.0,
+        "prev_close": 1240.0,
+        "points_change": 14.0,
+        "pct_change": 1.13,
+        "gap_points": 2.0,
+        "gap_pct": 0.16,
+        "intraday_points": 12.0,
+        "intraday_pct": 0.97,
+        "prev_points_change": 5.0,
+        "prev_pct_change": 0.4,
+        "week_points_change": 22.0,
+        "week_pct_change": 1.79,
+        "comparison_summary": "Continued Rise",
+        "history": history,
+    }
+    monkeypatch.setattr(
+        handlers,
+        "search_and_compare_companies",
+        lambda q, limit=3: {"primary": comp_primary, "exchange_twin": None, "matches": [comp_primary]},
+    )
+    monkeypatch.setattr(
+        handlers,
+        "fetch_company_with_exchange_twin",
+        lambda sym: {"primary": comp_primary, "exchange_twin": None},
+    )
+
+    def _mk_anim_upd():
+        status_msg = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        msg = SimpleNamespace(
+            reply_text=AsyncMock(return_value=status_msg),
+            reply_photo=AsyncMock(),
+            reply_animation=AsyncMock(),
+        )
+        return SimpleNamespace(effective_user=SimpleNamespace(id=uid), effective_message=msg), status_msg
+
+    # 1. /search sends Growth/Fall GIF automatically + offers chart:search & anim:search buttons
+    upd_s, st_s = _mk_anim_upd()
+    asyncio.run(handlers.search_command(upd_s, SimpleNamespace(args=["reliance"], user_data={})))
+    assert upd_s.effective_message.reply_animation.await_count == 1
+    s_gif = upd_s.effective_message.reply_animation.call_args.kwargs["animation"]
+    assert Image.open(s_gif).format == "GIF"
+    s_markup = st_s.edit_text.call_args.kwargs["reply_markup"]
+    s_cbs = [b.callback_data for row in s_markup.inline_keyboard for b in row if b.callback_data]
+    assert any(cb.startswith("chart:search:") for cb in s_cbs)
+    assert any(cb.startswith("anim:search:") for cb in s_cbs)
+
+    # 2. On-demand chart:search: sends static Green/Red PNG
+    cb_msg = SimpleNamespace(
+        reply_text=AsyncMock(return_value=SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())),
+        reply_photo=AsyncMock(),
+        reply_animation=AsyncMock(),
+    )
+    cb_upd = SimpleNamespace(
+        effective_user=SimpleNamespace(id=uid),
+        effective_message=cb_msg,
+        callback_query=SimpleNamespace(data="chart:search:RELIANCE.NS", message=cb_msg, answer=AsyncMock()),
+    )
+    asyncio.run(handlers.button_callback_handler(cb_upd, SimpleNamespace(user_data={})))
+    assert cb_msg.reply_photo.await_count == 1
+    assert cb_msg.reply_photo.call_args.kwargs["photo"].getvalue()[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 3. /predict sends both static Green/Red PNG and Growth/Fall Animation GIF
+    monkeypatch.setattr(
+        handlers,
+        "analyze_stock",
+        lambda ticker: {
+            "symbol": "TCS.NS",
+            "name": "Tata Consultancy Services",
+            "currency": "Rs",
+            "current_price": 4100.0,
+            "target_15d": 4240.0,
+            "upside_pct": 3.41,
+            "signal": "Buy",
+            "rsi_14": 56.0,
+            "macd": 11.2,
+            "macd_signal": 8.4,
+            "dma_20": 4040.0,
+            "dma_50": 3980.0,
+            "support": 3940.0,
+            "resistance": 4170.0,
+            "pe_ratio": 28.0,
+            "roe_pct": 50.0,
+            "debt_to_equity_ratio": 0.08,
+            "sentiment": {"sentiment": "N/A"},
+            "chart_data": {
+                "dates": [datetime(2026, 11, 20) + timedelta(days=i) for i in range(30)],
+                "closes": [4000.0 + i * 3.5 for i in range(30)],
+                "dma_20": [3980.0 + i * 3.0 for i in range(30)],
+                "dma_50": [3940.0 + i * 2.5 for i in range(30)],
+                "forecast_dates": [datetime(2026, 12, 20) + timedelta(days=i + 1) for i in range(15)],
+                "forecast_prices": [4105.0 + i * 9.0 for i in range(15)],
+            },
+        },
+    )
+    upd_p, _ = _mk_anim_upd()
+    asyncio.run(handlers.predict_command(upd_p, SimpleNamespace(args=["TCS"], user_data={})))
+    assert upd_p.effective_message.reply_photo.await_count == 1
+    assert upd_p.effective_message.reply_animation.await_count == 1
+    assert Image.open(upd_p.effective_message.reply_animation.call_args.kwargs["animation"]).format == "GIF"
+
+    # 4. Day Trade: /tradeplan, /timemachine, and /scan each send Green/Red animations
+    upd_tp, _ = _mk_anim_upd()
+    asyncio.run(handlers.tradeplan_command(upd_tp, SimpleNamespace(args=["RELIANCE"], user_data={})))
+    assert upd_tp.effective_message.reply_animation.await_count == 1
+
+    upd_tm, _ = _mk_anim_upd()
+    asyncio.run(handlers.timemachine_command(upd_tm, SimpleNamespace(args=["RELIANCE"], user_data={})))
+    assert upd_tm.effective_message.reply_photo.await_count == 1
+    assert upd_tm.effective_message.reply_animation.await_count == 1
+
+    monkeypatch.setattr(
+        handlers,
+        "scan_day_trade_setups",
+        lambda scope, custom_syms, orb: {
+            "scope": "India NSE",
+            "scanned_count": 10,
+            "universe_count": 10,
+            "hits": [{"symbol": "RELIANCE.NS", "currency": "Rs", "price": 1254.0, "chg_pct": 1.8, "setups": ["20D Breakout"], "rsi": 62.0}],
+            "top_movers": [{"symbol": "TCS.NS", "currency": "Rs", "price": 4050.0, "chg_pct": -1.2}],
+        },
+    )
+    upd_sc, _ = _mk_anim_upd()
+    asyncio.run(handlers.scan_command(upd_sc, SimpleNamespace(args=["india"], user_data={})))
+    assert upd_sc.effective_message.reply_animation.await_count == 1
+
+
+
