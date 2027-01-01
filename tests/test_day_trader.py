@@ -337,11 +337,16 @@ def test_simplified_menus_and_manual_first_callbacks(isolated_db, authorized_use
     asyncio.run(handlers.start_command(start_upd, SimpleNamespace(args=[], user_data={})))
     start_call = start_msg.reply_text.call_args
     start_text = start_call.args[0]
-    start_cbs = _collect_callbacks(start_call.kwargs.get("reply_markup"))
+    start_markup = start_call.kwargs.get("reply_markup")
+    start_cbs = _collect_callbacks(start_markup)
     assert "/predict TCS" in start_text
     assert "Database:" not in start_text
     assert "Connected (" not in start_text
-    assert {"menu:markets", "menu:invest", "menu:portfolio", "menu:guide"}.issubset(set(start_cbs))
+    # Row 0 must be a single full-width ("long") tutorial button at the top
+    assert len(start_markup.inline_keyboard[0]) == 1
+    assert start_markup.inline_keyboard[0][0].callback_data == "menu:tutorial"
+    assert "Tutorial" in start_markup.inline_keyboard[0][0].text
+    assert {"menu:tutorial", "menu:markets", "menu:invest", "menu:portfolio", "menu:guide"}.issubset(set(start_cbs))
 
     # 2. Submenus & Day-Trader Studio route feature buttons through guide:*
     markets_text, markets_cbs = _run_cb("menu:markets")
@@ -361,6 +366,35 @@ def test_simplified_menus_and_manual_first_callbacks(isolated_db, authorized_use
     assert any(cb == "guide:scan" for cb in hub_cbs)
     assert any(cb == "guide:tradeplan" for cb in hub_cbs)
 
+    # 2b. Tutorial hub & 5 lessons (Stocks, Trading, ETFs, FD/RD, Bot routine) + /tutorial command
+    tut_home_text, tut_home_cbs = _run_cb("menu:tutorial")
+    assert "Tutorial" in tut_home_text
+    assert {
+        "tutorial:stocks",
+        "tutorial:trading",
+        "tutorial:etfs",
+        "tutorial:fdrd",
+        "tutorial:bot",
+    }.issubset(set(tut_home_cbs))
+
+    expected_topics = {
+        "stocks": "Stock",
+        "trading": "Stop-Loss",
+        "etfs": "ETF",
+        "fdrd": "Recurring Deposit",
+        "bot": "Routine",
+    }
+    for topic, keyword in expected_topics.items():
+        lesson_text, lesson_cbs = _run_cb(f"tutorial:{topic}")
+        assert keyword in lesson_text, f"Expected {keyword!r} in tutorial:{topic}"
+        assert "How to use Arth-AI" in lesson_text
+        assert "menu:tutorial" in lesson_cbs
+
+    tut_msg = SimpleNamespace(reply_text=AsyncMock())
+    tut_upd = SimpleNamespace(effective_user=SimpleNamespace(id=uid, first_name="Test"), effective_message=tut_msg)
+    asyncio.run(handlers.tutorial_command(tut_upd, SimpleNamespace(args=["etfs"], user_data={})))
+    assert "GOLDBEES" in tut_msg.reply_text.call_args.args[0]
+
     # 3. Every guide:* callback shows a plain-English manual first ("What it does" + "How to use")
     for fn in ("indices", "scan", "tradeplan", "timemachine", "risk", "alert", "paper", "predict", "search"):
         manual_text, manual_cbs = _run_cb(f"guide:{fn}")
@@ -378,4 +412,5 @@ def test_simplified_menus_and_manual_first_callbacks(isolated_db, authorized_use
     assert paper_text
     plan_text, _ = _run_cb("run:tradeplan:RELIANCE.NS")
     assert "RELIANCE.NS" in plan_text
+
 

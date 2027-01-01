@@ -116,6 +116,12 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton(
+                    "🎓 Beginner Tutorial: Stocks, ETFs, FD/RD & Bot",
+                    callback_data="menu:tutorial",
+                )
+            ],
+            [
                 InlineKeyboardButton("🔍 Search & Markets", callback_data="menu:markets"),
                 InlineKeyboardButton("📈 Predict & Wealth", callback_data="menu:invest"),
             ],
@@ -330,6 +336,7 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], i
     lines.extend(
         [
             "",
+            "🎓 <b>New to Investing?</b> Tap the top <b>Beginner Tutorial</b> button (or type <code>/tutorial</code>) to learn Stocks, Trading, ETFs, FD &amp; RD step-by-step.",
             "👇 <b>Tap any button below</b> — every function shows a quick <b>How-To Manual</b> first before running!",
             "<i>Or just type any company name (like</i> <code>Reliance</code> <i>or</i> <code>Tesla</code><i>) for instant NSE + BSE prices.</i>",
             "",
@@ -1718,6 +1725,208 @@ async def _send_function_manual(
         )
 
 
+def _tutorial_home_keyboard() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [InlineKeyboardButton("1️⃣ Stock & Share Market Basics (NSE, BSE & US)", callback_data="tutorial:stocks")],
+            [InlineKeyboardButton("2️⃣ How to Trade Stocks & Day Trading Safely", callback_data="tutorial:trading")],
+            [InlineKeyboardButton("3️⃣ ETFs, Index Funds, Gold & Silver Explained", callback_data="tutorial:etfs")],
+            [InlineKeyboardButton("4️⃣ Fixed Deposit (FD), Recurring Deposit (RD) & Tax", callback_data="tutorial:fdrd")],
+            [InlineKeyboardButton("5️⃣ How to Use Arth-AI Daily (Full Routine)", callback_data="tutorial:bot")],
+        ]
+    )
+
+
+async def _send_tutorial_home(target_msg: Message) -> None:
+    await target_msg.reply_text(
+        "<b>🎓 Beginner Tutorial — Markets, ETFs, FD/RD &amp; How to Use Arth-AI</b>\n\n"
+        "Learn everything step by step in plain English — from buying your first share, "
+        "to safe day-trading, ETFs, Fixed Deposits (FD) &amp; Recurring Deposits (RD), "
+        "plus the exact bot buttons to use for each step.\n\n"
+        "<i>👇 Pick a lesson below (start at 1️⃣ or jump to any topic):</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_tutorial_home_keyboard(),
+    )
+
+
+async def _send_tutorial_lesson(target_msg: Message, topic: str) -> None:
+    key = (topic or "stocks").strip().lower()
+    alias_map = {
+        "1": "stocks",
+        "stock": "stocks",
+        "share": "stocks",
+        "shares": "stocks",
+        "2": "trading",
+        "trade": "trading",
+        "daytrade": "trading",
+        "3": "etfs",
+        "etf": "etfs",
+        "gold": "etfs",
+        "4": "fdrd",
+        "fd": "fdrd",
+        "rd": "fdrd",
+        "5": "bot",
+        "routine": "bot",
+    }
+    key = alias_map.get(key, key)
+
+    lessons: dict[str, tuple[str, list[list[InlineKeyboardButton]]]] = {
+        "stocks": (
+            "<b>🎓 Lesson 1/5: Stock &amp; Share Market Basics</b>\n\n"
+            "<b>📘 What is a Stock / Share?</b>\n"
+            "Buying 1 share makes you a tiny part-owner of a real business (like Reliance, TCS, or Apple).\n"
+            "• <b>Stock Exchanges:</b> India has <b>NSE</b> (<code>.NS</code>) &amp; <b>BSE</b> (<code>.BO</code>); the US has <b>Nasdaq</b> &amp; NYSE.\n"
+            "• <b>Market Indices:</b> Scoreboards like <b>BSE Sensex</b> (top 30 Indian companies), <b>Nifty 50</b> (top 50 NSE), &amp; <b>Nasdaq</b> track overall market mood.\n"
+            "• <b>Investing vs Trading:</b> <i>Investing</i> = holding strong businesses for months/years to compound wealth. <i>Trading</i> = capturing shorter price moves over days or the same day.\n"
+            "• <b>Key Terms:</b> <i>P/E Ratio</i> (price vs profit), <i>Market Cap</i> (company size), <i>52W High/Low</i> (1-year range).\n\n"
+            "<b>🤖 How to use Arth-AI for Lesson 1:</b>\n"
+            "1. Type any company name (e.g. <code>Reliance</code> or <code>Tata</code>) or run <code>/search reliance</code> to see <b>NSE + BSE prices side-by-side</b> and today vs yesterday move.\n"
+            "2. Check market mood with <b>Live Sensex/Nifty/Nasdaq</b> (<code>/indices</code>).\n"
+            "3. Find top quality stocks in a sector using <b>Best Stocks</b> (<code>/screen IT</code>).",
+            [
+                [
+                    InlineKeyboardButton("🔍 Try Stock Search", callback_data="guide:search"),
+                    InlineKeyboardButton("📊 Check Live Indices", callback_data="guide:indices"),
+                ],
+                [InlineKeyboardButton("🏆 Best Stocks by Sector", callback_data="guide:screen")],
+                [
+                    InlineKeyboardButton("📚 All Lessons", callback_data="menu:tutorial"),
+                    InlineKeyboardButton("➡️ Next: Stock Trading", callback_data="tutorial:trading"),
+                ],
+            ],
+        ),
+        "trading": (
+            "<b>🎓 Lesson 2/5: How to Do Stock &amp; Day Trading Safely</b>\n\n"
+            "<b>📘 Two Golden Rules Before You Buy:</b>\n"
+            "1. <b>Set a Stop-Loss (SL) First:</b> Your safety exit price if the trade goes wrong — so a small loss never wipes out your savings.\n"
+            "2. <b>Aim for 2R Target (2× Reward vs Risk):</b> Risk ₹10 per share to target ₹20 gain. Even winning 45% of trades makes profit!\n"
+            "• <b>Swing Trading (Days–Weeks):</b> Follow 20-day / 50-day moving averages &amp; RSI trend.\n"
+            "• <b>Day Trading (Same Day):</b> Trade clean breakouts above the first 15-min high (<i>Opening Range Breakout</i>) and close by 3:20 PM IST.\n"
+            "• <b>Position Sizing:</b> Max loss per trade ÷ (Entry − Stop-Loss) = exact safe shares to buy.\n\n"
+            "<b>🤖 How to use Arth-AI for Lesson 2:</b>\n"
+            "• <b>15-Day Swing Forecast:</b> Run <code>/predict TCS</code> for price targets &amp; chart.\n"
+            "• <b>5-Step Day-Trading Studio (<code>/daytrade</code>):</b>\n"
+            "  1️⃣ <code>/scan</code> — Find moving setups automatically\n"
+            "  2️⃣ <code>/tradeplan RELIANCE</code> — Get exact Entry, Stop &amp; 2R Target\n"
+            "  3️⃣ <code>/timemachine</code> — Test 10,000 simulated outcomes first\n"
+            "  4️⃣ <code>/risk</code> — Check max-loss PASS/BLOCK &amp; share count\n"
+            "  5️⃣ <code>/alert plan</code> &amp; <code>/paper</code> — Live alerts &amp; practice log",
+            [
+                [
+                    InlineKeyboardButton("⚡ Open Day-Trading Studio", callback_data="cmd:daytrade"),
+                    InlineKeyboardButton("🔮 Try 15D Forecast", callback_data="guide:predict"),
+                ],
+                [
+                    InlineKeyboardButton("⬅️ Market Basics", callback_data="tutorial:stocks"),
+                    InlineKeyboardButton("📚 All Lessons", callback_data="menu:tutorial"),
+                    InlineKeyboardButton("➡️ Next: ETFs", callback_data="tutorial:etfs"),
+                ],
+            ],
+        ),
+        "etfs": (
+            "<b>🎓 Lesson 3/5: ETFs, Index Funds, Gold &amp; Silver</b>\n\n"
+            "<b>📘 What is an ETF (Exchange Traded Fund)?</b>\n"
+            "An ETF bundles dozens of shares or commodities into <b>1 single unit</b> you buy/sell on NSE/BSE just like a stock — lowering risk while keeping fees tiny.\n"
+            "• <b>Index ETFs (e.g. <code>NIFTYBEES</code>, <code>QQQ</code>):</b> Buying <code>NIFTYBEES</code> owns India's top 50 Nifty companies in one click.\n"
+            "• <b>Gold &amp; Silver ETFs (<code>GOLDBEES</code>, <code>SILVERBEES</code>):</b> Digital gold/silver that tracks pure market prices with zero making charges or storage worry.\n"
+            "• <b>Why Hold ETFs?</b> Great long-term core wealth (Equity ETF) + crash protection (Gold ETF).\n\n"
+            "<b>🤖 How to use Arth-AI for Lesson 3:</b>\n"
+            "1. Check live <code>GOLDBEES</code> &amp; <code>SILVERBEES</code> rates in <b>Gold, FD &amp; RD Rates</b> (<code>/rates</code>).\n"
+            "2. Check 30-day &amp; 90-day momentum across Indian/US ETFs in <b>Sector Trends</b> (<code>/trends</code>).\n"
+            "3. Plan how much to put in Equity vs Gold vs Safe Debt with <b>Money Split</b> (<code>/allocate 100000 moderate</code>).",
+            [
+                [
+                    InlineKeyboardButton("🪙 Live Gold & Silver ETFs", callback_data="guide:rates"),
+                    InlineKeyboardButton("🚀 Check Market Trends", callback_data="guide:trends"),
+                ],
+                [InlineKeyboardButton("🥧 Open Money Split Planner", callback_data="guide:allocate")],
+                [
+                    InlineKeyboardButton("⬅️ Trading", callback_data="tutorial:trading"),
+                    InlineKeyboardButton("📚 All Lessons", callback_data="menu:tutorial"),
+                    InlineKeyboardButton("➡️ Next: FD & RD", callback_data="tutorial:fdrd"),
+                ],
+            ],
+        ),
+        "fdrd": (
+            "<b>🎓 Lesson 4/5: Fixed Deposit (FD), Recurring Deposit (RD) &amp; Tax</b>\n\n"
+            "<b>📘 Safe Savings Before Market Risk:</b>\n"
+            "• <b>Fixed Deposit (FD):</b> Lock a lump sum (e.g. ₹1,00,000) in a bank for fixed guaranteed interest (~6.5%–7.5% p.a.). Best for your <b>emergency fund</b> &amp; goals under 2 years (DICGC insures up to ₹5L per bank).\n"
+            "• <b>Recurring Deposit (RD):</b> Deposit a fixed amount every month (e.g. ₹5,000/month) with quarterly compounding — perfect for turning monthly salary savings into safe capital.\n"
+            "• <b>Smart Indian Tax Rules:</b>\n"
+            "  – <b>Stocks / Equity ETFs:</b> Held &lt;1 yr = 20% STCG; &gt;1 yr = ₹1.25L tax-free/yr, 12.5% above.\n"
+            "  – <b>FD / RD Interest:</b> Taxed at your income slab (banks cut TDS if annual interest crosses limit).\n\n"
+            "<b>🤖 How to use Arth-AI for Lesson 4:</b>\n"
+            "1. Run <code>/rates</code> to compare PSU Bank FD rates, RD maturity amounts &amp; Gold ETFs.\n"
+            "2. Run <code>/allocate 100000 low</code> to build a conservative FD + Gold + Equity plan.\n"
+            "3. Track buys with <code>/buy</code> and verify exact STCG/LTCG/FD tax via <code>/tax</code>.",
+            [
+                [
+                    InlineKeyboardButton("🪙 Compare FD, RD & Gold", callback_data="guide:rates"),
+                    InlineKeyboardButton("🧾 Try Tax Calculator", callback_data="guide:tax"),
+                ],
+                [
+                    InlineKeyboardButton("💼 Log Portfolio Buy", callback_data="guide:buy"),
+                    InlineKeyboardButton("🥧 Low-Risk Split", callback_data="guide:allocate"),
+                ],
+                [
+                    InlineKeyboardButton("⬅️ ETFs & Gold", callback_data="tutorial:etfs"),
+                    InlineKeyboardButton("📚 All Lessons", callback_data="menu:tutorial"),
+                    InlineKeyboardButton("➡️ Next: Bot Routine", callback_data="tutorial:bot"),
+                ],
+            ],
+        ),
+        "bot": (
+            "<b>🎓 Lesson 5/5: Complete Arth-AI Daily Routine</b>\n\n"
+            "<b>🤖 How to use Arth-AI daily (Beginner → Pro):</b>\n"
+            "• <b>🌅 Morning Check (9:00–9:15 AM IST):</b>\n"
+            "  Read the auto 9:00 AM briefing or tap <b>Live Indices</b> (<code>/indices</code>) + <b>Company News</b> (<code>/daynews</code>).\n"
+            "• <b>🔍 Checking Any Stock or ETF:</b>\n"
+            "  Just type a company name (<code>Reliance</code>, <code>Nvidia</code>) → tap <b>15-Day Forecast</b> (<code>/predict</code>) → check <b>Best Stocks</b> (<code>/screen</code>).\n"
+            "• <b>🛡 Building Safe Long-Term Wealth:</b>\n"
+            "  Keep emergency funds in <b>FD/RD</b> (<code>/rates</code>), build core wealth in <b>ETFs/Stocks</b> (<code>/allocate</code>, <code>/ipo</code>), log trades in <code>/buy</code>, and check tax with <code>/tax</code>.\n"
+            "• <b>⚡ Practice Day Trading Safely:</b>\n"
+            "  Always follow <b>1→5 Day-Trading Studio</b> (<code>/daytrade</code>) &amp; run <code>/timemachine</code> + <code>/risk</code> before risking real money.\n"
+            "• <b>🔔 Set Alerts &amp; Relax:</b>\n"
+            "  Use <code>/alert RELIANCE 1320 above</code> so the bot notifies you automatically.",
+            [
+                [
+                    InlineKeyboardButton("🔍 Search & Markets", callback_data="menu:markets"),
+                    InlineKeyboardButton("📈 Predict & Wealth", callback_data="menu:invest"),
+                ],
+                [
+                    InlineKeyboardButton("⚡ Day-Trading Studio", callback_data="cmd:daytrade"),
+                    InlineKeyboardButton("💼 Portfolio & Tax", callback_data="menu:portfolio"),
+                ],
+                [
+                    InlineKeyboardButton("⬅️ FD, RD & Tax", callback_data="tutorial:fdrd"),
+                    InlineKeyboardButton("📚 All Lessons", callback_data="menu:tutorial"),
+                ],
+            ],
+        ),
+    }
+
+    lesson = lessons.get(key)
+    if lesson is None:
+        await _send_tutorial_home(target_msg)
+        return
+    text, rows = lesson
+    await target_msg.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=_back_to_menu_keyboard(rows),
+    )
+
+
+@authorized_only
+async def tutorial_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /tutorial [topic]: show interactive investing, trading, ETF, FD/RD & bot tutorial."""
+    _set_awaiting(context, None)
+    if context.args:
+        await _send_tutorial_lesson(update.effective_message, context.args[0])
+        return
+    await _send_tutorial_home(update.effective_message)
+
+
 @authorized_only
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle interactive inline keyboard callbacks."""
@@ -1741,6 +1950,17 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             parse_mode=ParseMode.HTML,
             reply_markup=_main_menu_keyboard(),
         )
+        return
+
+    if data == "menu:tutorial":
+        _set_awaiting(context, None)
+        await _send_tutorial_home(target_msg)
+        return
+
+    if data.startswith("tutorial:"):
+        _set_awaiting(context, None)
+        topic = data.split(":", 1)[1]
+        await _send_tutorial_lesson(target_msg, topic)
         return
 
     if data == "menu:markets":
@@ -1784,7 +2004,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             "2️⃣ <b>Manual Before Every Tool:</b> Clicking any menu function first explains <b>what it does</b> and <b>how to use it</b>, then lets you run it in one tap.\n"
             "3️⃣ <b>Day-Trading Studio:</b> Follow Steps 1→5 (Scan → Plan Stop/Target → 10k Time Machine → Risk Check → Alerts).\n"
             "4️⃣ <b>Private Family Accounts:</b> Your portfolio, alerts, and plans are isolated per Telegram user.\n\n"
-            "<i>Need to reset anytime? Send <code>/start</code> or tap Main Menu below.</i>",
+            "<i>Want to learn Stocks, Trading, ETFs, FD &amp; RD from scratch? Tap the Tutorial button below!</i>",
             parse_mode=ParseMode.HTML,
             reply_markup=_main_menu_keyboard(),
         )
@@ -2952,6 +3172,8 @@ def register_handlers(application: Application) -> None:
     """Attach all CommandHandlers, inline button CallbackQueryHandler, and guided text handler."""
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", start_command))
+    application.add_handler(CommandHandler("tutorial", tutorial_command))
+    application.add_handler(CommandHandler("learn", tutorial_command))
     application.add_handler(CommandHandler("indices", indices_command))
     application.add_handler(CommandHandler("sensex", indices_command))
     application.add_handler(CommandHandler("nasdaq", indices_command))

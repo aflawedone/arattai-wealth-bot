@@ -40,6 +40,7 @@ DEFAULT_TARGET_PCT = 15.0
 
 BOT_COMMANDS = [
     BotCommand("start", "Open interactive menu & command guide"),
+    BotCommand("tutorial", "Step-by-step tutorial: Stocks, Trading, ETFs, FD/RD & Bot"),
     BotCommand("daytrade", "Day-Trader Hub (Scanner, Plan, Time Machine, Risk, Alerts)"),
     BotCommand("scan", "Scan India/US setups or Opening-Range Breakouts"),
     BotCommand("tradeplan", "Build Opening-Range entry, stop loss & 2R target plan"),
