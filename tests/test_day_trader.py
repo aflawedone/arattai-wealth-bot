@@ -574,4 +574,106 @@ def test_search_predict_and_daytrade_animations_end_to_end(isolated_db, authoriz
     assert upd_sc.effective_message.reply_animation.await_count == 1
 
 
+def test_beginner_and_pro_modular_modes_per_user(isolated_db, authorized_user):
+    beginner_uid = authorized_user
+    father_uid = 555666777
+    database.add_authorized_user(father_uid, "Father")
+
+    def _collect_cbs(markup) -> list[str]:
+        return [b.callback_data for row in markup.inline_keyboard for b in row if getattr(b, "callback_data", None)]
+
+    def _run_cb(uid: int, data: str):
+        status_msg = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        cb_msg = SimpleNamespace(reply_text=AsyncMock(return_value=status_msg), reply_photo=AsyncMock(), reply_animation=AsyncMock())
+        query = SimpleNamespace(data=data, message=cb_msg, answer=AsyncMock())
+        upd = SimpleNamespace(effective_user=SimpleNamespace(id=uid), effective_message=cb_msg, callback_query=query)
+        ctx = SimpleNamespace(args=[], user_data={})
+        asyncio.run(handlers.button_callback_handler(upd, ctx))
+        call = cb_msg.reply_text.call_args
+        return call.args[0], call.kwargs.get("reply_markup"), ctx
+
+    # 1. Beginner defaults cleanly and sees Beginner Guided Mode + Pro toggle
+    assert database.get_user_experience_mode(beginner_uid) == "beginner"
+    beg_msg = SimpleNamespace(reply_text=AsyncMock())
+    asyncio.run(
+        handlers.start_command(
+            SimpleNamespace(effective_user=SimpleNamespace(id=beginner_uid), effective_message=beg_msg),
+            SimpleNamespace(args=[], user_data={}),
+        )
+    )
+    beg_text = beg_msg.reply_text.call_args.args[0]
+    beg_markup = beg_msg.reply_text.call_args.kwargs["reply_markup"]
+    assert "Beginner Guided Mode" in beg_text
+    assert beg_markup.inline_keyboard[0][0].callback_data == "menu:tutorial"
+    assert "mode:pro" in _collect_cbs(beg_markup)
+
+    # 2. Father switches to Pro Cockpit via /pro while Beginner stays isolated in Beginner Mode
+    pro_msg = SimpleNamespace(reply_text=AsyncMock())
+    asyncio.run(
+        handlers.pro_mode_command(
+            SimpleNamespace(effective_user=SimpleNamespace(id=father_uid), effective_message=pro_msg),
+            SimpleNamespace(args=[], user_data={}),
+        )
+    )
+    assert database.get_user_experience_mode(father_uid) == "pro"
+    assert database.get_user_experience_mode(beginner_uid) == "beginner"
+
+    pro_text = pro_msg.reply_text.call_args.args[0]
+    pro_markup = pro_msg.reply_text.call_args.kwargs["reply_markup"]
+    pro_cbs = _collect_cbs(pro_markup)
+    assert "Pro Modular Cockpit" in pro_text
+    # Top long Tutorial button stays intact even in Pro Mode
+    assert len(pro_markup.inline_keyboard[0]) == 1
+    assert pro_markup.inline_keyboard[0][0].callback_data == "menu:tutorial"
+    assert {"mod:scan", "mod:risk", "mod:research", "mod:portfolio", "mod:alerts", "mode:beginner"}.issubset(set(pro_cbs))
+
+    # 3. Pro modular panels & 1-click risk preset work cleanly
+    scan_txt, scan_mk, scan_ctx = _run_cb(father_uid, "mod:scan")
+    assert "Scanner" in scan_txt and scan_ctx.user_data.get("awaiting") == "scan"
+    assert "run:scan:orb" in _collect_cbs(scan_mk)
+
+    risk_txt, risk_mk, _ = _run_cb(father_uid, "mod:risk")
+    assert "Guardrails" in risk_txt and "setrules:IN:500000:5000" in _collect_cbs(risk_mk)
+
+    preset_txt, _, _ = _run_cb(father_uid, "setrules:IN:500000:5000")
+    assert "500,000" in preset_txt and database.get_or_create_trader_config(father_uid).budget_inr == 500000.0
+
+    res_txt, res_mk, _ = _run_cb(father_uid, "mod:research")
+    assert "SEC EDGAR" in res_txt and "run:pelosi" in _collect_cbs(res_mk)
+
+    port_txt, port_mk, _ = _run_cb(father_uid, "mod:portfolio")
+    assert "Portfolio" in port_txt and "run:rates" in _collect_cbs(port_mk)
+
+    al_txt, _, al_ctx = _run_cb(father_uid, "mod:alerts")
+    assert "Alerts" in al_txt and al_ctx.user_data.get("awaiting") == "alert"
+
+    # 4. Pro Day-Trader Hub renders direct cockpit; Beginner Day-Trader Hub renders guided steps
+    pro_hub_txt, pro_hub_mk, _ = _run_cb(father_uid, "cmd:daytrade")
+    assert "Pro Cockpit" in pro_hub_txt and "pro:tradeplan" in _collect_cbs(pro_hub_mk)
+
+    beg_hub_txt, beg_hub_mk, _ = _run_cb(beginner_uid, "cmd:daytrade")
+    assert "Simple 5-Step Flow" in beg_hub_txt and "guide:tradeplan" in _collect_cbs(beg_hub_mk)
+
+    # 5. /mode & /beginner work cleanly
+    mode_msg = SimpleNamespace(reply_text=AsyncMock())
+    asyncio.run(
+        handlers.mode_command(
+            SimpleNamespace(effective_user=SimpleNamespace(id=father_uid), effective_message=mode_msg),
+            SimpleNamespace(args=[], user_data={}),
+        )
+    )
+    assert "Choose Your Workspace Mode" in mode_msg.reply_text.call_args.args[0]
+
+    beg_switch_msg = SimpleNamespace(reply_text=AsyncMock())
+    asyncio.run(
+        handlers.beginner_mode_command(
+            SimpleNamespace(effective_user=SimpleNamespace(id=father_uid), effective_message=beg_switch_msg),
+            SimpleNamespace(args=[], user_data={}),
+        )
+    )
+    assert database.get_user_experience_mode(father_uid) == "beginner"
+    assert "Beginner Guided Mode" in beg_switch_msg.reply_text.call_args.args[0]
+
+
+
 

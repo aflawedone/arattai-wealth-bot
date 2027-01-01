@@ -105,6 +105,7 @@ class TraderConfig(Base):
     cash_buffer_pct = Column(Float, nullable=False, default=10.0)
     min_reward_risk = Column(Float, nullable=False, default=1.0)
     max_trades_per_day = Column(Integer, nullable=False, default=3)
+    experience_mode = Column(String(16), nullable=False, default="beginner")
     blocked_json = Column(Text, nullable=False, default="[]")
     updated_at = Column(DateTime, nullable=False, default=_utcnow_naive)
 
@@ -216,6 +217,14 @@ def init_db() -> bool:
                     text(
                         "CREATE INDEX IF NOT EXISTS ix_portfolio_holdings_telegram_user_id "
                         "ON portfolio_holdings (telegram_user_id)"
+                    )
+                )
+        trader_cols = {col["name"] for col in inspect(engine).get_columns("trader_configs")}
+        if "experience_mode" not in trader_cols:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE trader_configs ADD COLUMN experience_mode VARCHAR(16) NOT NULL DEFAULT 'beginner'"
                     )
                 )
         logger.info("Database schema initialized successfully.")
@@ -479,8 +488,9 @@ def update_trader_config(
     cash_buffer_pct: Optional[float] = None,
     min_reward_risk: Optional[float] = None,
     max_trades_per_day: Optional[int] = None,
+    experience_mode: Optional[str] = None,
 ) -> TraderConfig:
-    """Update per-user budget or risk rules."""
+    """Update per-user budget, risk rules, or UI experience mode ('beginner' or 'pro')."""
     uid = _resolve_uid(telegram_user_id)
     with get_db() as db:
         cfg = db.query(TraderConfig).filter(TraderConfig.telegram_user_id == uid).first()
@@ -503,10 +513,35 @@ def update_trader_config(
             cfg.min_reward_risk = float(min_reward_risk)
         if max_trades_per_day is not None:
             cfg.max_trades_per_day = int(max_trades_per_day)
+        if experience_mode is not None:
+            norm = experience_mode.strip().lower()
+            if norm not in {"beginner", "pro"}:
+                raise ValueError("experience_mode must be 'beginner' or 'pro'.")
+            cfg.experience_mode = norm
         cfg.updated_at = _utcnow_naive()
         db.flush()
         db.refresh(cfg)
         return cfg
+
+
+def get_user_experience_mode(telegram_user_id: Optional[int] = None) -> str:
+    """Return 'pro' or 'beginner' (default) for the given Telegram user."""
+    try:
+        cfg = get_or_create_trader_config(telegram_user_id)
+        mode = (getattr(cfg, "experience_mode", None) or "beginner").strip().lower()
+        return "pro" if mode == "pro" else "beginner"
+    except Exception as exc:
+        logger.debug("Defaulting to beginner mode for user %s: %s", telegram_user_id, exc)
+        return "beginner"
+
+
+def set_user_experience_mode(telegram_user_id: Optional[int], mode: str) -> str:
+    """Persist 'beginner' or 'pro' experience mode per user and return normalized value."""
+    norm = (mode or "beginner").strip().lower()
+    if norm not in {"beginner", "pro"}:
+        raise ValueError("Mode must be 'beginner' or 'pro'.")
+    update_trader_config(telegram_user_id, experience_mode=norm)
+    return norm
 
 
 def save_trader_plan(

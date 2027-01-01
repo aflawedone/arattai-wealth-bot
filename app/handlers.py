@@ -36,11 +36,13 @@ from app.database import (
     get_latest_trader_plan,
     get_or_create_trader_config,
     get_paper_orders,
+    get_user_experience_mode,
     is_owner_user,
     is_user_authorized,
     remove_authorized_user,
     save_plan_timemachine,
     save_trader_plan,
+    set_user_experience_mode,
     update_trader_config,
 )
 from app.services.charts import (
@@ -136,16 +138,44 @@ def _get_awaiting(context: ContextTypes.DEFAULT_TYPE) -> Optional[str]:
     return None
 
 
-def _main_menu_keyboard() -> InlineKeyboardMarkup:
-    """Clean, simple category dashboard for easy mobile navigation."""
+def _main_menu_keyboard(mode: str = "beginner") -> InlineKeyboardMarkup:
+    """Adaptive main dashboard: Guided Beginner view vs Pro Modular Workstation (tutorial always at top)."""
+    top_tutorial_row = [
+        InlineKeyboardButton(
+            "🎓 Beginner Tutorial: Stocks, ETFs, FD/RD & Bot",
+            callback_data="menu:tutorial",
+        )
+    ]
+    if (mode or "beginner").strip().lower() == "pro":
+        return InlineKeyboardMarkup(
+            [
+                top_tutorial_row,
+                [
+                    InlineKeyboardButton("📊 Live Indices", callback_data="run:indices"),
+                    InlineKeyboardButton("🔎 Quick Search", callback_data="pro:search"),
+                ],
+                [
+                    InlineKeyboardButton("🔍 Scan Module", callback_data="mod:scan"),
+                    InlineKeyboardButton("⚡ Trade Cockpit", callback_data="cmd:daytrade"),
+                ],
+                [
+                    InlineKeyboardButton("⚖️ Risk & Rules Module", callback_data="mod:risk"),
+                    InlineKeyboardButton("🔮 Quant Forecast", callback_data="pro:predict"),
+                ],
+                [
+                    InlineKeyboardButton("🏛 Research & SEC", callback_data="mod:research"),
+                    InlineKeyboardButton("💼 Portfolio & Tax", callback_data="mod:portfolio"),
+                ],
+                [
+                    InlineKeyboardButton("🔔 Alerts Module", callback_data="mod:alerts"),
+                    InlineKeyboardButton("⚡ Pro • Switch to Beginner 🌱", callback_data="mode:beginner"),
+                ],
+            ]
+        )
+
     return InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton(
-                    "🎓 Beginner Tutorial: Stocks, ETFs, FD/RD & Bot",
-                    callback_data="menu:tutorial",
-                )
-            ],
+            top_tutorial_row,
             [
                 InlineKeyboardButton("🔍 Search & Markets", callback_data="menu:markets"),
                 InlineKeyboardButton("📈 Predict & Wealth", callback_data="menu:invest"),
@@ -158,8 +188,113 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🔔 Price Alerts", callback_data="guide:alert"),
                 InlineKeyboardButton("📖 How Everything Works", callback_data="menu:guide"),
             ],
+            [
+                InlineKeyboardButton("🌱 Mode: Beginner  •  Switch to Pro ⚡", callback_data="mode:pro"),
+            ],
         ]
     )
+
+
+def _mode_selector_keyboard(current_mode: str = "beginner") -> InlineKeyboardMarkup:
+    b_tag = "✅ " if current_mode != "pro" else ""
+    p_tag = "✅ " if current_mode == "pro" else ""
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton(f"{b_tag}🌱 Beginner Mode (Guided Manuals)", callback_data="mode:beginner"),
+            ],
+            [
+                InlineKeyboardButton(f"{p_tag}⚡ Pro Mode (Modular Cockpit)", callback_data="mode:pro"),
+            ],
+            [
+                InlineKeyboardButton("🎓 Open Beginner Tutorial", callback_data="menu:tutorial"),
+            ],
+        ]
+    )
+
+
+def _pro_scan_module_keyboard() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("🇮🇳 India Daily", callback_data="run:scan:india"),
+                InlineKeyboardButton("🇺🇸 US Nasdaq Daily", callback_data="run:scan:us"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Intraday ORB", callback_data="run:scan:orb"),
+                InlineKeyboardButton("🌐 India + US All", callback_data="run:scan:all"),
+            ],
+            [
+                InlineKeyboardButton("📐 Build ORB/ATR Plan", callback_data="pro:tradeplan"),
+                InlineKeyboardButton("⚡ Trade Cockpit", callback_data="cmd:daytrade"),
+            ],
+        ]
+    )
+
+
+def _pro_risk_module_keyboard() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("▶️ Check Active Plan Risk", callback_data="run:risk:"),
+                InlineKeyboardButton("📝 Paper Book", callback_data="run:paper"),
+            ],
+            [
+                InlineKeyboardButton("🛡 IN Conservative (₹50K/₹500)", callback_data="setrules:IN:50000:500"),
+                InlineKeyboardButton("⚖️ IN Standard (₹1L/₹1.5K)", callback_data="setrules:IN:100000:1500"),
+            ],
+            [
+                InlineKeyboardButton("🔥 IN Pro (₹5L/₹5K)", callback_data="setrules:IN:500000:5000"),
+                InlineKeyboardButton("🇺🇸 US Pro ($10K/$100)", callback_data="setrules:US:10000:100"),
+            ],
+            [InlineKeyboardButton("⚡ Trade Cockpit", callback_data="cmd:daytrade")],
+        ]
+    )
+
+
+def _pro_research_module_keyboard() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("📊 Live Indices", callback_data="run:indices"),
+                InlineKeyboardButton("🚀 Macro & ETF Trends", callback_data="run:trends"),
+            ],
+            [
+                InlineKeyboardButton("🏦 Active IPOs", callback_data="run:ipo"),
+                InlineKeyboardButton("📰 Ticker News", callback_data="pro:daynews"),
+            ],
+            [
+                InlineKeyboardButton("🏆 IT Screen", callback_data="run:screen:IT"),
+                InlineKeyboardButton("🏆 US Tech Screen", callback_data="run:screen:US_TECH"),
+                InlineKeyboardButton("🏆 Bank Screen", callback_data="run:screen:BANKING"),
+            ],
+            [
+                InlineKeyboardButton("🏛 TSLA SEC", callback_data="run:earnings:TSLA"),
+                InlineKeyboardButton("🏛 NVDA SEC", callback_data="run:earnings:NVDA"),
+                InlineKeyboardButton("🦅 Pelosi PTRs", callback_data="run:pelosi"),
+            ],
+        ]
+    )
+
+
+def _pro_portfolio_module_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("💼 Live Portfolio P&L", callback_data="run:portfolio"),
+            InlineKeyboardButton("🪙 Gold / FD / RD", callback_data="run:rates"),
+        ],
+        [
+            InlineKeyboardButton("➕ Log Buy Trade", callback_data="pro:buy"),
+            InlineKeyboardButton("🧾 Tax Calc / Presets", callback_data="pro:tax"),
+        ],
+        [
+            InlineKeyboardButton("🥧 ₹1L Mod Split", callback_data="run:allocate:100000:moderate"),
+            InlineKeyboardButton("🥧 ₹5L High Risk", callback_data="run:allocate:500000:high"),
+        ],
+    ]
+    if is_owner:
+        rows.append([InlineKeyboardButton("👥 Authorized Family Users", callback_data="run:users")])
+    return _back_to_menu_keyboard(rows)
 
 
 def _markets_menu_keyboard() -> InlineKeyboardMarkup:
@@ -349,46 +484,128 @@ def owner_only(
     return wrapper
 
 
-def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], is_owner: bool = False) -> str:
-    """Build clean, simple /start welcome dashboard grouped into 4 plain-English categories."""
+def _build_start_text(
+    holdings_count: int,
+    db_ok: bool,
+    db_err: Optional[str],
+    is_owner: bool = False,
+    mode: str = "beginner",
+) -> str:
+    """Build clean mode-aware /start dashboard: Guided Beginner vs Modular Pro Workstation."""
+    norm_mode = "pro" if (mode or "").strip().lower() == "pro" else "beginner"
+    mode_badge = "⚡ <b>Pro Modular Cockpit</b>" if norm_mode == "pro" else "🌱 <b>Beginner Guided Mode</b>"
     lines = [
-        "<b>Arth-AI — Simple Stock, Wealth &amp; Day-Trade Assistant</b>",
-        f"💼 <b>Tracked Holdings:</b> {holdings_count}  |  ⏰ <b>Briefing:</b> Mon–Fri 9:00 AM IST",
+        f"<b>Arth-AI — {mode_badge}</b>",
+        f"💼 <b>Holdings:</b> {holdings_count}  |  ⏰ <b>Briefing:</b> Mon–Fri 9:00 AM IST  |  🔄 Switch: <code>/mode</code>",
     ]
     if not db_ok:
         lines.append(f"⚠️ <i>Storage temporarily unavailable ({_esc(db_err or 'retrying')})</i>")
 
-    lines.extend(
-        [
-            "",
-            "🎓 <b>New to Investing?</b> Tap the top <b>Beginner Tutorial</b> button (or type <code>/tutorial</code>) to learn Stocks, Trading, ETFs, FD &amp; RD step-by-step.",
-            "👇 <b>Tap any button below</b> — every function shows a quick <b>How-To Manual</b> first before running!",
-            "<i>Or just type any company name (like</i> <code>Reliance</code> <i>or</i> <code>Tesla</code><i>) for instant NSE + BSE prices.</i>",
-            "",
-            "• 🔍 <b>Search &amp; Markets</b> — NSE + BSE prices, Sensex, Nasdaq &amp; news",
-            "• 📈 <b>Predict &amp; Wealth</b> — Stock forecast (<code>/predict TCS</code>), top picks, IPOs, Gold/FD &amp; split",
-            "• ⚡ <b>Day-Trading Studio</b> — Find breakouts, plan Stop/Target, 10k Time Machine &amp; risk check",
-            "• 💼 <b>Portfolio &amp; Tax</b> — Log trades, profit/loss &amp; Indian tax calculator",
-        ]
-    )
+    if norm_mode == "pro":
+        lines.extend(
+            [
+                "",
+                "🎓 <b>Top Tutorial:</b> Always available at the top or via <code>/tutorial</code>.",
+                "⚡ <b>Direct Modular Access</b> — no step-by-step manuals blocking execution. Type any ticker for instant NSE+BSE chart &amp; GIF, or launch any module:",
+                "• 🔍 <b>Scan Module:</b> 20D Breakout / Bull Flag / RSI / Intraday ORB",
+                "• ⚡ <b>Trade Cockpit:</b> <code>/tradeplan RELIANCE atr:1.5 2R</code> • <code>/timemachine</code> • <code>/predict TCS</code>",
+                "• ⚖️ <b>Risk &amp; Rules:</b> 1-tap budget caps, max-loss sizer, PASS/BLOCK &amp; paper ledger",
+                "• 🏛 <b>Research &amp; Portfolio:</b> Live Indices, SEC EDGAR, Pelosi PTRs, FD/RD &amp; tax",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "🎓 <b>New to Investing?</b> Tap the top <b>Beginner Tutorial</b> button (or type <code>/tutorial</code>) to learn Stocks, Trading, ETFs, FD &amp; RD step-by-step.",
+                "👇 <b>Tap any button below</b> — every function shows a quick <b>How-To Manual</b> first before running!",
+                "<i>Or just type any company name (like</i> <code>Reliance</code> <i>or</i> <code>Tesla</code><i>) for instant NSE + BSE prices &amp; animation.</i>",
+                "",
+                "• 🔍 <b>Search &amp; Markets</b> — NSE + BSE prices, Sensex, Nasdaq &amp; news",
+                "• 📈 <b>Predict &amp; Wealth</b> — Stock forecast (<code>/predict TCS</code>), top picks, IPOs, Gold/FD &amp; split",
+                "• ⚡ <b>Day-Trading Studio</b> — Find breakouts, plan Stop/Target, 10k Time Machine &amp; risk check",
+                "• 💼 <b>Portfolio &amp; Tax</b> — Log trades, profit/loss &amp; Indian tax calculator",
+            ]
+        )
     if is_owner:
-        lines.append("• 👥 <b>Family Access</b> — Add family Telegram IDs via <code>/allow &lt;id&gt; Name</code>")
+        lines.append("• 👥 <b>Family Access</b> — Each Telegram ID keeps its own mode &amp; data (<code>/allow &lt;id&gt; Name</code>)")
     return "\n".join(lines)
+
+
+async def _send_home_dashboard(
+    target_msg: Message,
+    user_id: Optional[int],
+    mode_override: Optional[str] = None,
+) -> None:
+    db_ok, _, db_err = await asyncio.to_thread(check_db_health)
+    holdings = await asyncio.to_thread(get_active_holdings, None, user_id) if db_ok else []
+    mode = mode_override or (await asyncio.to_thread(get_user_experience_mode, user_id) if db_ok else "beginner")
+    msg = _build_start_text(len(holdings), db_ok, db_err, is_owner=is_owner_user(user_id), mode=mode)
+    await target_msg.reply_text(
+        msg,
+        parse_mode=ParseMode.HTML,
+        reply_markup=_main_menu_keyboard(mode=mode),
+    )
+
+
+def _build_mode_picker_text(current_mode: str) -> str:
+    cur_label = "⚡ Pro Modular Cockpit" if current_mode == "pro" else "🌱 Beginner Guided Mode"
+    return (
+        f"<b>🧭 Choose Your Workspace Mode</b>\n"
+        f"<b>Current Mode (Saved For Your Account):</b> {cur_label}\n\n"
+        "• <b>🌱 Beginner Mode</b> — Shows plain-English <i>What it does + How to use</i> manuals before every function &amp; step-by-step guidance.\n"
+        "• <b>⚡ Pro Mode</b> — Direct plug-and-play modules (<i>Scanner, Trade Cockpit, Risk Sizer, SEC Research, Portfolio/Tax</i>) with 1-tap execution &amp; custom syntax.\n\n"
+        "<i>Note: Saved separately per family member (you &amp; your father can each keep your preferred mode), and the 🎓 Tutorial button stays at the top in both modes!</i>"
+    )
 
 
 @authorized_only
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start and /help: display interactive menu + examples (verifies DB silently)."""
+    """Handle /start and /help: display mode-aware Beginner or Pro interactive menu."""
     _set_awaiting(context, None)
     user_id = getattr(update.effective_user, "id", None)
-    db_ok, _, db_err = await asyncio.to_thread(check_db_health)
-    holdings = await asyncio.to_thread(get_active_holdings, None, user_id) if db_ok else []
-    msg = _build_start_text(len(holdings), db_ok, db_err, is_owner=is_owner_user(user_id))
+    await _send_home_dashboard(update.effective_message, user_id)
+
+
+@authorized_only
+async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /mode [beginner|pro]: choose or switch per-user workspace mode."""
+    _set_awaiting(context, None)
+    user_id = getattr(update.effective_user, "id", None)
+    if context.args:
+        arg = context.args[0].strip().lower()
+        if arg in {"pro", "expert", "fast", "modular"}:
+            await asyncio.to_thread(set_user_experience_mode, user_id, "pro")
+            await _send_home_dashboard(update.effective_message, user_id, mode_override="pro")
+            return
+        if arg in {"beginner", "learn", "guided", "easy"}:
+            await asyncio.to_thread(set_user_experience_mode, user_id, "beginner")
+            await _send_home_dashboard(update.effective_message, user_id, mode_override="beginner")
+            return
+    cur_mode = await asyncio.to_thread(get_user_experience_mode, user_id)
     await update.effective_message.reply_text(
-        msg,
+        _build_mode_picker_text(cur_mode),
         parse_mode=ParseMode.HTML,
-        reply_markup=_main_menu_keyboard(),
+        reply_markup=_mode_selector_keyboard(cur_mode),
     )
+
+
+@authorized_only
+async def pro_mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /pro: switch caller into Pro Modular Cockpit."""
+    _set_awaiting(context, None)
+    user_id = getattr(update.effective_user, "id", None)
+    await asyncio.to_thread(set_user_experience_mode, user_id, "pro")
+    await _send_home_dashboard(update.effective_message, user_id, mode_override="pro")
+
+
+@authorized_only
+async def beginner_mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /beginner: switch caller into Guided Beginner Mode."""
+    _set_awaiting(context, None)
+    user_id = getattr(update.effective_user, "id", None)
+    await asyncio.to_thread(set_user_experience_mode, user_id, "beginner")
+    await _send_home_dashboard(update.effective_message, user_id, mode_override="beginner")
 
 
 async def _execute_predict(target_msg: Message, raw_ticker: str) -> None:
@@ -2023,14 +2240,157 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     if data == "menu:home":
         _set_awaiting(context, None)
-        db_ok, _, db_err = await asyncio.to_thread(check_db_health)
-        holdings = await asyncio.to_thread(get_active_holdings, None, user_id) if db_ok else []
+        await _send_home_dashboard(target_msg, user_id)
+        return
+
+    if data == "mode:picker":
+        _set_awaiting(context, None)
+        cur_mode = await asyncio.to_thread(get_user_experience_mode, user_id)
         await target_msg.reply_text(
-            _build_start_text(len(holdings), db_ok, db_err, is_owner=is_owner_user(user_id)),
+            _build_mode_picker_text(cur_mode),
             parse_mode=ParseMode.HTML,
-            reply_markup=_main_menu_keyboard(),
+            reply_markup=_mode_selector_keyboard(cur_mode),
         )
         return
+
+    if data in {"mode:pro", "mode:beginner"}:
+        _set_awaiting(context, None)
+        target_mode = "pro" if data == "mode:pro" else "beginner"
+        await asyncio.to_thread(set_user_experience_mode, user_id, target_mode)
+        await _send_home_dashboard(target_msg, user_id, mode_override=target_mode)
+        return
+
+    if data == "mod:scan":
+        _set_awaiting(context, "scan")
+        await target_msg.reply_text(
+            "<b>🔍 Module: Market &amp; ORB Scanner</b>\n\n"
+            "Launch an instant scan below or reply with a custom watchlist (e.g. <code>RELIANCE,TCS,NVDA</code> or <code>TSLA orb</code>):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_pro_scan_module_keyboard(),
+        )
+        return
+
+    if data == "mod:risk":
+        _set_awaiting(context, None)
+        cfg = await asyncio.to_thread(get_or_create_trader_config, user_id)
+        await target_msg.reply_text(
+            "<b>⚖️ Module: Position Sizing &amp; Risk Rules</b>\n\n"
+            f"• <b>India:</b> Budget ₹{cfg.budget_inr:,.0f} | Max Loss/Trade ₹{cfg.max_loss_inr:,.0f}\n"
+            f"• <b>US:</b> Budget ${cfg.budget_usd:,.0f} | Max Loss/Trade ${cfg.max_loss_usd:,.0f}\n"
+            f"• <b>Guardrails:</b> Max Pos {cfg.max_position_pct:.0f}% | Cash Buffer {cfg.cash_buffer_pct:.0f}% | Min R:R {cfg.min_reward_risk:.1f} | Trades/Day {cfg.max_trades_per_day}\n\n"
+            "<i>Tap a 1-click preset below or send custom limits:</i> <code>/rules IN 200000 2500</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_pro_risk_module_keyboard(),
+        )
+        return
+
+    if data.startswith("setrules:"):
+        _set_awaiting(context, None)
+        _, mkt, raw_b, raw_l = data.split(":", 3)
+        b_val, l_val = float(raw_b), float(raw_l)
+        if mkt == "IN":
+            cfg = await asyncio.to_thread(update_trader_config, user_id, budget_inr=b_val, max_loss_inr=l_val)
+            summary = f"India Budget ₹{cfg.budget_inr:,.0f} | Max Loss/Trade ₹{cfg.max_loss_inr:,.0f}"
+        else:
+            cfg = await asyncio.to_thread(update_trader_config, user_id, budget_usd=b_val, max_loss_usd=l_val)
+            summary = f"US Budget ${cfg.budget_usd:,.0f} | Max Loss/Trade ${cfg.max_loss_usd:,.0f}"
+        await target_msg.reply_text(
+            f"✅ <b>Risk Preset Saved:</b> {_esc(summary)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_pro_risk_module_keyboard(),
+        )
+        return
+
+    if data == "mod:research":
+        _set_awaiting(context, None)
+        await target_msg.reply_text(
+            "<b>🏛 Module: Macro, Sector Alpha, SEC EDGAR &amp; Congress PTRs</b>\n\n"
+            "Select any data feed directly — instant execution:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_pro_research_module_keyboard(),
+        )
+        return
+
+    if data == "mod:portfolio":
+        _set_awaiting(context, None)
+        await target_msg.reply_text(
+            "<b>💼 Module: Portfolio P&amp;L, Gold/FD/RD &amp; Liquidation Tax</b>\n\n"
+            "Direct access to holdings valuation, bank/ETF benchmarks, allocation split &amp; tax calculations:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_pro_portfolio_module_keyboard(is_owner=is_owner_user(user_id)),
+        )
+        return
+
+    if data == "mod:alerts":
+        _set_awaiting(context, "alert")
+        await target_msg.reply_text(
+            "<b>🔔 Module: Live Price, Stop &amp; Target Alerts</b>\n\n"
+            "Reply with rule: <code>SYMBOL PRICE</code> • <code>TSLA stop 355</code> • <code>NVDA pct:3</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_alert_help_markup(),
+        )
+        return
+
+    if data.startswith("pro:"):
+        fn_key = data.split(":", 1)[1].strip().lower()
+        if fn_key == "search":
+            _set_awaiting(context, "search")
+            await target_msg.reply_text(
+                "<b>🔎 Pro Quick Search</b> — Reply with ticker/company (NSE+BSE+GIF), or tap preset:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_search_help_markup(),
+            )
+            return
+        if fn_key == "predict":
+            _set_awaiting(context, "predict")
+            await target_msg.reply_text(
+                "<b>🔮 Pro Quant Forecast</b> — Reply with ticker (e.g. <code>TCS.NS</code>, <code>NVDA</code>) for 15D Ridge + Green/Red GIF:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_predict_help_markup(),
+            )
+            return
+        if fn_key == "tradeplan":
+            _set_awaiting(context, "tradeplan")
+            await target_msg.reply_text(
+                "<b>📐 Pro Trade Plan</b> — Reply <code>SYMBOL [or-mid|or-low|pct:1.5|atr:1.5] [1R|2R|3R|price:X]</code> (includes 5m Candle GIF):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tradeplan_help_markup(),
+            )
+            return
+        if fn_key == "timemachine":
+            _set_awaiting(context, "timemachine")
+            await target_msg.reply_text(
+                "<b>⏳ Pro 10,000-Replay Time Machine</b> — Reply with ticker or run active plan:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_timemachine_help_markup(),
+            )
+            return
+        if fn_key == "daynews":
+            _set_awaiting(context, "daynews")
+            await target_msg.reply_text(
+                "<b>📰 Pro Ticker News</b> — Reply with ticker (e.g. <code>RELIANCE</code>, <code>TSLA</code>):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(
+                    [[InlineKeyboardButton("RELIANCE.NS", callback_data="run:daynews:RELIANCE.NS"), InlineKeyboardButton("TSLA", callback_data="run:daynews:TSLA")]]
+                ),
+            )
+            return
+        if fn_key == "buy":
+            _set_awaiting(context, "buy")
+            await target_msg.reply_text(
+                "<b>➕ Log Buy Trade</b> — Reply <code>SYMBOL QTY PRICE [YYYY-MM-DD]</code> (e.g. <code>INFY.NS 20 1520 2024-06-10</code>):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_to_menu_keyboard(),
+            )
+            return
+        if fn_key == "tax":
+            _set_awaiting(context, "tax")
+            await target_msg.reply_text(
+                "<b>🧾 Pro Liquidation Tax</b> — Reply <code>SYMBOL</code> or <code>buy sell qty days [equity|gold|fd]</code>:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tax_help_markup(),
+            )
+            return
 
     if data == "menu:tutorial":
         _set_awaiting(context, None)
@@ -2078,15 +2438,18 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     if data == "menu:guide":
         _set_awaiting(context, None)
+        cur_mode = await asyncio.to_thread(get_user_experience_mode, user_id)
         await target_msg.reply_text(
             "<b>📖 Quick Guide — How Arth-AI Works</b>\n\n"
-            "1️⃣ <b>Instant Price Check:</b> Just type any company name (like <code>Reliance</code> or <code>Tesla</code>) in chat to get NSE + BSE live prices.\n"
-            "2️⃣ <b>Manual Before Every Tool:</b> Clicking any menu function first explains <b>what it does</b> and <b>how to use it</b>, then lets you run it in one tap.\n"
-            "3️⃣ <b>Day-Trading Studio:</b> Follow Steps 1→5 (Scan → Plan Stop/Target → 10k Time Machine → Risk Check → Alerts).\n"
-            "4️⃣ <b>Private Family Accounts:</b> Your portfolio, alerts, and plans are isolated per Telegram user.\n\n"
-            "<i>Want to learn Stocks, Trading, ETFs, FD &amp; RD from scratch? Tap the Tutorial button below!</i>",
+            "1️⃣ <b>Instant Price Check:</b> Just type any company name (like <code>Reliance</code> or <code>Tesla</code>) in chat to get NSE + BSE live prices + Growth/Fall GIF.\n"
+            "2️⃣ <b>Two Saved Modes per Family Member:</b>\n"
+            "   • <b>🌱 Beginner Mode</b> shows <i>What it does + How to use</i> manuals before running tools.\n"
+            "   • <b>⚡ Pro Mode</b> unlocks fast direct modules (<i>Scanner, Trade Cockpit, Risk Sizer, SEC Research</i>).\n"
+            "   Switch anytime with <code>/mode</code>, <code>/pro</code>, or <code>/beginner</code>.\n"
+            "3️⃣ <b>Top Tutorial Always Available:</b> Tap the top <b>Beginner Tutorial</b> button (or send <code>/tutorial</code>) anytime.\n"
+            "4️⃣ <b>Private Family Accounts:</b> Portfolios, modes, alerts, and plans stay isolated per Telegram user.",
             parse_mode=ParseMode.HTML,
-            reply_markup=_main_menu_keyboard(),
+            reply_markup=_main_menu_keyboard(mode=cur_mode),
         )
         return
 
@@ -2411,25 +2774,57 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 # Day-Trader Workflow Handlers (from Jakeschincariol/day-trader-skill)
 # ---------------------------------------------------------------------------
 
-def _daytrade_hub_keyboard(active_sym: Optional[str] = None) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton("1️⃣ Scan Moving Stocks", callback_data="guide:scan"),
-            InlineKeyboardButton("2️⃣ Plan Entry & Stop", callback_data="guide:tradeplan"),
-        ],
-        [
-            InlineKeyboardButton("3️⃣ Test Odds (10K)", callback_data="guide:timemachine"),
-            InlineKeyboardButton("4️⃣ Size & Risk Check", callback_data="guide:risk"),
-        ],
-        [
-            InlineKeyboardButton("5️⃣ Price Alerts", callback_data="guide:alert"),
-            InlineKeyboardButton("📝 Practice Trade Log", callback_data="guide:paper"),
-        ],
-        [
-            InlineKeyboardButton("📰 Ticker News", callback_data="guide:daynews"),
-            InlineKeyboardButton("🏛️ Earnings & Pelosi", callback_data="guide:research"),
-        ],
-    ]
+def _daytrade_hub_keyboard(active_sym: Optional[str] = None, mode: str = "beginner") -> InlineKeyboardMarkup:
+    is_pro = (mode or "beginner").strip().lower() == "pro"
+    if is_pro:
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("🇮🇳 Scan IN", callback_data="run:scan:india"),
+                InlineKeyboardButton("🇺🇸 Scan US", callback_data="run:scan:us"),
+                InlineKeyboardButton("⚡ ORB", callback_data="run:scan:orb"),
+            ],
+            [
+                InlineKeyboardButton("📐 ORB / ATR Plan", callback_data="pro:tradeplan"),
+                InlineKeyboardButton("⏳ 10K Time Machine", callback_data="pro:timemachine"),
+            ],
+            [
+                InlineKeyboardButton("⚖️ Risk Check", callback_data="cmd:risk"),
+                InlineKeyboardButton("⚙️ Risk Module", callback_data="mod:risk"),
+            ],
+            [
+                InlineKeyboardButton("🔔 Alerts Module", callback_data="mod:alerts"),
+                InlineKeyboardButton("📝 Paper Book", callback_data="run:paper"),
+            ],
+            [
+                InlineKeyboardButton("📰 News", callback_data="pro:daynews"),
+                InlineKeyboardButton("🏛 Research Module", callback_data="mod:research"),
+            ],
+            [
+                InlineKeyboardButton("🌱 Switch to Beginner Guided", callback_data="mode:beginner"),
+            ],
+        ]
+    else:
+        rows = [
+            [
+                InlineKeyboardButton("1️⃣ Scan Moving Stocks", callback_data="guide:scan"),
+                InlineKeyboardButton("2️⃣ Plan Entry & Stop", callback_data="guide:tradeplan"),
+            ],
+            [
+                InlineKeyboardButton("3️⃣ Test Odds (10K)", callback_data="guide:timemachine"),
+                InlineKeyboardButton("4️⃣ Size & Risk Check", callback_data="guide:risk"),
+            ],
+            [
+                InlineKeyboardButton("5️⃣ Price Alerts", callback_data="guide:alert"),
+                InlineKeyboardButton("📝 Practice Trade Log", callback_data="guide:paper"),
+            ],
+            [
+                InlineKeyboardButton("📰 Ticker News", callback_data="guide:daynews"),
+                InlineKeyboardButton("🏛️ Earnings & Pelosi", callback_data="guide:research"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Switch to Pro Cockpit", callback_data="mode:pro"),
+            ],
+        ]
     if active_sym:
         safe = active_sym[:16]
         rows.insert(
@@ -2538,24 +2933,35 @@ def _alert_help_markup() -> InlineKeyboardMarkup:
 async def _execute_daytrade_hub(target_msg: Message, user_id: Optional[int] = None) -> None:
     clock = await asyncio.to_thread(market_clock_summary)
     cfg = await asyncio.to_thread(get_or_create_trader_config, user_id)
+    mode = (getattr(cfg, "experience_mode", None) or "beginner").strip().lower()
     plan = await asyncio.to_thread(get_latest_trader_plan, user_id)
     alerts = await asyncio.to_thread(get_active_price_alerts, user_id)
     in_icon = "🟢" if clock["india_open"] else "🔴"
     us_icon = "🟢" if clock["us_open"] else "🔴"
-    lines = [
-        "<b>⚡ Arth-AI Day-Trader Hub</b>",
-        "<i>Follow Steps 1→5 below. Every button explains how it works before running!</i>\n",
-        f"{in_icon} <b>India Market:</b> {_esc(clock['india_status'])}",
-        f"{us_icon} <b>US Market:</b> {_esc(clock['us_status'])}\n",
-        "<b>Simple 5-Step Flow:</b>",
-        "1️⃣ <b>Scan Stocks</b> — Spot stocks moving or breaking out today",
-        "2️⃣ <b>Plan Trade</b> — Auto-calculate Entry, Stop-Loss &amp; Profit Target",
-        "3️⃣ <b>Test Odds</b> — Run 10,000 Time Machine simulations before risking money",
-        "4️⃣ <b>Check Risk</b> — Compute safe share quantity within your budget",
-        "5️⃣ <b>Price Alerts</b> — Get notified here when Stop or Target hits\n",
-        f"💼 <b>Limits:</b> India Max Loss ₹{cfg.max_loss_inr:,.0f} (Budget ₹{cfg.budget_inr:,.0f}) | "
-        f"US Max Loss ${cfg.max_loss_usd:,.0f} (Budget ${cfg.budget_usd:,.0f}) | 🔔 Alerts: {len(alerts)}",
-    ]
+
+    if mode == "pro":
+        lines = [
+            "<b>⚡ Arth-AI Day-Trader Hub — Pro Cockpit</b>",
+            "<i>Direct modular execution (stop syntax: or-mid / or-low / pct:1.5 / atr:1.5 • target: 1.5R / 2R / price:X)</i>\n",
+            f"{in_icon} <b>IN:</b> {_esc(clock['india_status'])}  |  {us_icon} <b>US:</b> {_esc(clock['us_status'])}",
+            f"💼 <b>Risk Caps:</b> IN ₹{cfg.max_loss_inr:,.0f} / ₹{cfg.budget_inr:,.0f}  |  "
+            f"US ${cfg.max_loss_usd:,.0f} / ${cfg.budget_usd:,.0f}  |  Min R:R {cfg.min_reward_risk:.1f}  |  🔔 Alerts: {len(alerts)}",
+        ]
+    else:
+        lines = [
+            "<b>⚡ Arth-AI Day-Trader Hub</b>",
+            "<i>Follow Steps 1→5 below. Every button explains how it works before running!</i>\n",
+            f"{in_icon} <b>India Market:</b> {_esc(clock['india_status'])}",
+            f"{us_icon} <b>US Market:</b> {_esc(clock['us_status'])}\n",
+            "<b>Simple 5-Step Flow:</b>",
+            "1️⃣ <b>Scan Stocks</b> — Spot stocks moving or breaking out today",
+            "2️⃣ <b>Plan Trade</b> — Auto-calculate Entry, Stop-Loss &amp; Profit Target",
+            "3️⃣ <b>Test Odds</b> — Run 10,000 Time Machine simulations before risking money",
+            "4️⃣ <b>Check Risk</b> — Compute safe share quantity within your budget",
+            "5️⃣ <b>Price Alerts</b> — Get notified here when Stop or Target hits\n",
+            f"💼 <b>Limits:</b> India Max Loss ₹{cfg.max_loss_inr:,.0f} (Budget ₹{cfg.budget_inr:,.0f}) | "
+            f"US Max Loss ${cfg.max_loss_usd:,.0f} (Budget ${cfg.budget_usd:,.0f}) | 🔔 Alerts: {len(alerts)}",
+        ]
     active_sym: Optional[str] = None
     if plan is not None:
         active_sym = plan.symbol
@@ -2568,7 +2974,7 @@ async def _execute_daytrade_hub(target_msg: Message, user_id: Optional[int] = No
     await target_msg.reply_text(
         "\n".join(lines),
         parse_mode=ParseMode.HTML,
-        reply_markup=_daytrade_hub_keyboard(active_sym=active_sym),
+        reply_markup=_daytrade_hub_keyboard(active_sym=active_sym, mode=mode),
     )
 
 
@@ -3395,6 +3801,8 @@ async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await _execute_tax(update.effective_message, parts, user_id=user_id)
     elif awaiting == "tradeplan":
         await _execute_tradeplan(update.effective_message, parts, user_id=user_id)
+    elif awaiting == "scan":
+        await _execute_scan(update.effective_message, parts)
     elif awaiting == "timemachine":
         await _execute_timemachine(update.effective_message, parts, user_id=user_id)
     elif awaiting == "alert":
@@ -3414,6 +3822,9 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("help", start_command))
     application.add_handler(CommandHandler("tutorial", tutorial_command))
     application.add_handler(CommandHandler("learn", tutorial_command))
+    application.add_handler(CommandHandler("mode", mode_command))
+    application.add_handler(CommandHandler("pro", pro_mode_command))
+    application.add_handler(CommandHandler("beginner", beginner_mode_command))
     application.add_handler(CommandHandler("indices", indices_command))
     application.add_handler(CommandHandler("sensex", indices_command))
     application.add_handler(CommandHandler("nasdaq", indices_command))
