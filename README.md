@@ -20,7 +20,14 @@ Arth-AI is a modular, production-ready Telegram bot built with **FastAPI**, **py
 | `/buy <sym> <qty> <price> [date]` | `/buy INFY.NS 20 1520 2024-06-10` | Logs holding to `portfolio_holdings` in PostgreSQL for tracking & tax estimation. |
 | `/portfolio` | `/portfolio` | Lists all active holdings, live CMP, unrealized P&L, and holding period in days. |
 | `/tax <sym_or_params>` | `/tax INFY.NS` or `/tax 1500 2100 50 400 equity` | Computes post-Budget 2024 Indian STCG/LTCG tax (Equity 20% / 12.5% > ₹1.25L, Gold ETF, FD/RD + ₹40k TDS warning). |
-| **Daily 09:00 AM IST Job** | Automated (`APScheduler`) | Sends Mon–Fri morning briefing with market cues, Gold/Silver ETFs, and portfolio stop-loss/target alerts. |
+| `/daytrade` | `/daytrade` | Opens Day-Trader Hub (dual-market India IST & US ET clocks, Scanner, Trade Plan, Time Machine, Risk Check, Alerts). |
+| `/scan [india\|us\|orb]` | `/scan india`, `/scan orb` | Scans liquid NSE & US charts for 20D breakouts, bull flags, MA20 reclaims, RSI bounces, or 15m Opening-Range Breakouts. |
+| `/tradeplan <sym> [stop] [R]` | `/tradeplan RELIANCE`, `/tradeplan TSLA pct:1.5 2R` | Checks 15m Opening Range entry, sets rounded Stop Loss & Target (`or-mid`, `or-low`, `pct:X`, `atr:K`), and saves plan. |
+| `/timemachine [sym]` | `/timemachine RELIANCE`, `/timemachine TSLA` | Runs 10,000 Monte Carlo intraday replays + 60D historical rule backtest and renders a dark-mode Fan Chart PNG. |
+| `/risk [sym]` & `/rules` | `/risk`, `/rules IN 100000 1500` | Sizes whole shares within max-loss & cash buffers and enforces PASS/BLOCK risk checks before paper bracket logging. |
+| `/alert <sym> <price\|plan>` | `/alert RELIANCE 1250`, `/alert plan` | Saves persistent stop/target/%-move alerts checked during India/US market hours via `APScheduler`. |
+| `/paper`, `/earnings`, `/pelosi` | `/paper`, `/earnings TSLA`, `/pelosi` | Paper day-trade bracket ledger, US SEC EDGAR quarterly XBRL financials, and House Clerk STOCK Act PTR filings. |
+| **Daily 09:00 AM IST Job** | Automated (`APScheduler`) | Sends Mon–Fri morning briefing with market cues, Gold/Silver ETFs, and portfolio/price alerts. |
 
 ---
 
@@ -28,19 +35,21 @@ Arth-AI is a modular, production-ready Telegram bot built with **FastAPI**, **py
 
 ```text
 arattai-wealth-bot/
+├── .agents/skills/          # Installed Antigravity day-trader-* skills (MIT, from day-trader-skill)
 ├── app/
 │   ├── __init__.py
-│   ├── main.py              # FastAPI app, /webhook, /health, 09:00 IST APScheduler
+│   ├── main.py              # FastAPI app, /webhook, /health, APScheduler (briefing + alerts)
 │   ├── config.py            # Environment settings & cache TTL constants
-│   ├── database.py          # SQLAlchemy models (PortfolioHolding, ApiCache) + TTL caching
+│   ├── database.py          # SQLAlchemy models (PortfolioHolding, Trader*, ApiCache) + TTL caching
 │   ├── handlers.py          # Telegram CommandHandlers + @authorized_only security
 │   └── services/
 │       ├── __init__.py
-│       ├── market_data.py   # yfinance, Finnhub, Gold/Silver, RateScan FDs, RD math
+│       ├── day_trader.py    # Scanner, Entry/Exit Planner, Time Machine, Sizer/Risk, Alerts, SEC/PTR
+│       ├── market_data.py   # Yahoo HTTP, Groww NSE/BSE, Finnhub, Gold/Silver, RateScan FDs, RD math
 │       ├── quant_engine.py  # Indicators, Ridge 15D forecast, signals, screener, trends
 │       ├── ipo_service.py   # NSE IPO fetcher with headers, caching & QIB/OFS/PE scoring
 │       ├── tax_engine.py    # Post-Budget 2024 Indian capital gains & FD tax engine
-│       └── charts.py        # Headless Agg dark-mode PNG generators in io.BytesIO()
+│       └── charts.py        # Headless Agg dark-mode PNG generators (Forecast, Donut, Time Machine Fan)
 ├── tests/
 ├── requirements.txt
 ├── render.yaml

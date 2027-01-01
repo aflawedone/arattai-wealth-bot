@@ -25,16 +25,39 @@ from app import config
 from app.database import (
     add_authorized_user,
     add_holding,
+    add_paper_order,
+    add_price_alert,
     check_db_health,
+    clear_user_price_alerts,
+    deactivate_price_alert,
     get_active_holdings,
+    get_active_price_alerts,
     get_all_authorized_users,
+    get_latest_trader_plan,
+    get_or_create_trader_config,
+    get_paper_orders,
     is_owner_user,
     is_user_authorized,
     remove_authorized_user,
+    save_plan_timemachine,
+    save_trader_plan,
+    update_trader_config,
 )
 from app.services.charts import (
     generate_allocation_donut_chart,
     generate_price_forecast_chart,
+    generate_timemachine_fan_chart,
+)
+from app.services.day_trader import (
+    analyze_entry_and_build_plan,
+    fetch_congress_ptr_filings,
+    fetch_sec_earnings_summary,
+    fetch_symbol_news_headlines,
+    market_clock_summary,
+    market_spec,
+    run_time_machine,
+    scan_day_trade_setups,
+    size_and_check_risk,
 )
 from app.services.ipo_service import fetch_active_ipos
 from app.services.market_data import (
@@ -111,6 +134,10 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("➕ Log Trade", callback_data="prompt:buy"),
                 InlineKeyboardButton("💼 My Portfolio", callback_data="cmd:portfolio"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Day-Trader Hub", callback_data="cmd:daytrade"),
+                InlineKeyboardButton("🔔 Price Alerts", callback_data="prompt:alert"),
             ],
             [
                 InlineKeyboardButton("🧾 Tax Calculator", callback_data="prompt:tax"),
@@ -291,6 +318,9 @@ def _build_start_text(holdings_count: int, db_ok: bool, db_err: Optional[str], i
             "• <b>Log a Buy Trade</b> → /buy",
             "   Ex: <code>/buy INFY.NS 20 1520 2024-06-10</code>",
             "• <b>Live Portfolio P&amp;L</b> → /portfolio",
+            "• <b>Day-Trader Hub &amp; Time Machine</b> → /daytrade",
+            "   Ex: <code>/scan india</code>, <code>/tradeplan RELIANCE</code>, <code>/timemachine TSLA</code>",
+            "• <b>Live Stop/Target Alerts</b> → /alert  (e.g. <code>/alert RELIANCE 1250</code>)",
             "• <b>Budget 2024 Tax Calc</b> → /tax",
             "   Ex: <code>/tax INFY.NS</code> or <code>/tax 1500 2100 50 400 equity</code>",
         ]
@@ -1311,6 +1341,12 @@ def _format_company_comparison_message(
     safe_sym = sym[:24]
     extra_buttons.append(
         [
+            InlineKeyboardButton(f"📐 Plan {safe_sym[:14]}", callback_data=f"run:tradeplan:{safe_sym}"),
+            InlineKeyboardButton(f"⏳ Time Machine", callback_data=f"run:tm:{safe_sym}"),
+        ]
+    )
+    extra_buttons.append(
+        [
             InlineKeyboardButton(f"🔮 Forecast {safe_sym[:14]}", callback_data=f"run:predict:{safe_sym}"),
             InlineKeyboardButton("🔄 Refresh", callback_data=f"view:search:{safe_sym}"),
         ]
@@ -1593,6 +1629,1046 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await _execute_tax(target_msg, presets[preset], user_id=user_id)
         return
 
+    if data == "cmd:daytrade":
+        _set_awaiting(context, None)
+        await _execute_daytrade_hub(target_msg, user_id=user_id)
+        return
+
+    if data == "cmd:risk":
+        _set_awaiting(context, None)
+        await _execute_risk_check(target_msg, [], user_id=user_id)
+        return
+
+    if data == "cmd:paper":
+        _set_awaiting(context, None)
+        await _execute_paper_ledger(target_msg, user_id=user_id)
+        return
+
+    if data == "prompt:tradeplan":
+        _set_awaiting(context, "tradeplan")
+        await target_msg.reply_text(
+            _tradeplan_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_tradeplan_help_markup(),
+        )
+        return
+
+    if data == "prompt:timemachine":
+        _set_awaiting(context, "timemachine")
+        await target_msg.reply_text(
+            _timemachine_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_timemachine_help_markup(),
+        )
+        return
+
+    if data == "prompt:alert":
+        _set_awaiting(context, "alert")
+        await target_msg.reply_text(
+            _alert_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_alert_help_markup(),
+        )
+        return
+
+    if data == "prompt:daynews":
+        _set_awaiting(context, "daynews")
+        await target_msg.reply_text(
+            "<b>📰 Ticker News &amp; Intraday Move</b>\n\n"
+            "<b>Example:</b> <code>/daynews RELIANCE</code> or <code>/daynews TSLA</code>\n"
+            "<i>Reply with any symbol or company ticker:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [
+                    [
+                        InlineKeyboardButton("RELIANCE.NS", callback_data="run:daynews:RELIANCE.NS"),
+                        InlineKeyboardButton("TCS.NS", callback_data="run:daynews:TCS.NS"),
+                        InlineKeyboardButton("TSLA", callback_data="run:daynews:TSLA"),
+                    ]
+                ]
+            ),
+        )
+        return
+
+    if data == "prompt:earnings":
+        _set_awaiting(context, "earnings")
+        await target_msg.reply_text(
+            "<b>🏛️ US SEC Earnings Analyst &amp; Congress Tracker</b>\n\n"
+            "• US 10-Q/10-K SEC XBRL: <code>/earnings TSLA</code> or <code>/earnings NVDA</code>\n"
+            "• House STOCK Act PTRs: <code>/pelosi</code> or <code>/pelosi Pelosi</code>\n\n"
+            "<i>Tap a button below or reply with a US ticker:</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [
+                    [
+                        InlineKeyboardButton("TSLA Earnings", callback_data="run:earnings:TSLA"),
+                        InlineKeyboardButton("NVDA Earnings", callback_data="run:earnings:NVDA"),
+                        InlineKeyboardButton("AAPL Earnings", callback_data="run:earnings:AAPL"),
+                    ],
+                    [InlineKeyboardButton("🏛️ Track Pelosi PTRs", callback_data="run:pelosi")],
+                ]
+            ),
+        )
+        return
+
+    if data.startswith("run:scan:"):
+        _set_awaiting(context, None)
+        mode = data.split(":", 2)[2]
+        await _execute_scan(target_msg, [mode])
+        return
+
+    if data.startswith("run:tradeplan:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_tradeplan(target_msg, [sym], user_id=user_id)
+        return
+
+    if data.startswith("run:tm:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_timemachine(target_msg, [sym], user_id=user_id)
+        return
+
+    if data.startswith("run:risk:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_risk_check(target_msg, [sym], user_id=user_id)
+        return
+
+    if data.startswith("run:alertplan:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_alert_from_plan(target_msg, sym, user_id=user_id)
+        return
+
+    if data == "run:alertlist":
+        _set_awaiting(context, None)
+        await _execute_alert_command(target_msg, ["list"], user_id=user_id)
+        return
+
+    if data == "run:alertclear":
+        _set_awaiting(context, None)
+        await _execute_alert_command(target_msg, ["clear"], user_id=user_id)
+        return
+
+    if data.startswith("run:paperbuy:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_paper_buy(target_msg, sym, user_id=user_id)
+        return
+
+    if data == "run:pelosi":
+        _set_awaiting(context, None)
+        await _execute_pelosi(target_msg, "Pelosi")
+        return
+
+    if data.startswith("run:earnings:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_earnings(target_msg, sym)
+        return
+
+    if data.startswith("run:daynews:"):
+        _set_awaiting(context, None)
+        sym = data.split(":", 2)[2]
+        await _execute_daynews(target_msg, sym)
+        return
+
+
+# ---------------------------------------------------------------------------
+# Day-Trader Workflow Handlers (from Jakeschincariol/day-trader-skill)
+# ---------------------------------------------------------------------------
+
+def _daytrade_hub_keyboard(active_sym: Optional[str] = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🇮🇳 Scan India Setups", callback_data="run:scan:india"),
+            InlineKeyboardButton("🇺🇸 Scan US Setups", callback_data="run:scan:us"),
+        ],
+        [
+            InlineKeyboardButton("⚡ Intraday ORB Scan", callback_data="run:scan:orb"),
+            InlineKeyboardButton("📐 Plan Entry & Exit", callback_data="prompt:tradeplan"),
+        ],
+        [
+            InlineKeyboardButton("⏳ Time Machine (10K)", callback_data="prompt:timemachine"),
+            InlineKeyboardButton("⚖️ Size & Risk Check", callback_data="cmd:risk"),
+        ],
+        [
+            InlineKeyboardButton("🔔 Price Alerts", callback_data="prompt:alert"),
+            InlineKeyboardButton("📝 Paper Ledger", callback_data="cmd:paper"),
+        ],
+        [
+            InlineKeyboardButton("📰 Ticker News", callback_data="prompt:daynews"),
+            InlineKeyboardButton("🏛️ SEC / Pelosi", callback_data="prompt:earnings"),
+        ],
+    ]
+    if active_sym:
+        safe = active_sym[:16]
+        rows.insert(
+            0,
+            [
+                InlineKeyboardButton(f"⏳ Time Machine {safe}", callback_data=f"run:tm:{active_sym[:24]}"),
+                InlineKeyboardButton(f"⚖️ Check {safe}", callback_data=f"run:risk:{active_sym[:24]}"),
+            ],
+        )
+    return _back_to_menu_keyboard(rows)
+
+
+def _tradeplan_usage_text() -> str:
+    return (
+        "<b>📐 Entry Timer &amp; Exit Planner</b>\n\n"
+        "Checks the 15-min Opening Range breakout and calculates Stop Loss &amp; Target (1R/2R).\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>/tradeplan RELIANCE</code> (or-mid stop, 2R target)\n"
+        "• <code>/tradeplan TCS or-low 2R</code>\n"
+        "• <code>/tradeplan TSLA pct:1.5 1.5R</code>\n"
+        "• <code>/tradeplan NVDA atr:1.5 2R</code>\n\n"
+        "<i>Tap a quick stock below or reply with a ticker (e.g.</i> <code>INFY or-mid 2R</code><i>):</i>"
+    )
+
+
+def _tradeplan_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("RELIANCE.NS", callback_data="run:tradeplan:RELIANCE.NS"),
+                InlineKeyboardButton("TCS.NS", callback_data="run:tradeplan:TCS.NS"),
+                InlineKeyboardButton("INFY.NS", callback_data="run:tradeplan:INFY.NS"),
+            ],
+            [
+                InlineKeyboardButton("TSLA", callback_data="run:tradeplan:TSLA"),
+                InlineKeyboardButton("NVDA", callback_data="run:tradeplan:NVDA"),
+                InlineKeyboardButton("AAPL", callback_data="run:tradeplan:AAPL"),
+            ],
+        ]
+    )
+
+
+def _timemachine_usage_text() -> str:
+    return (
+        "<b>⏳ Time Machine — 10,000-Replay Simulator</b>\n\n"
+        "Replays 10,000 intraday sessions from the stock's last 60 days of 5m bars plus "
+        "actual historical rule backtests before you risk a rupee or dollar.\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>/timemachine RELIANCE</code>\n"
+        "• <code>/timemachine TSLA</code>\n"
+        "• Or run <code>/timemachine</code> alone to test your latest <code>/tradeplan</code>\n\n"
+        "<i>Tap a stock below or reply with a ticker:</i>"
+    )
+
+
+def _timemachine_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("⏳ RELIANCE.NS", callback_data="run:tm:RELIANCE.NS"),
+                InlineKeyboardButton("⏳ TCS.NS", callback_data="run:tm:TCS.NS"),
+            ],
+            [
+                InlineKeyboardButton("⏳ TSLA", callback_data="run:tm:TSLA"),
+                InlineKeyboardButton("⏳ NVDA", callback_data="run:tm:NVDA"),
+            ],
+        ]
+    )
+
+
+def _alert_usage_text() -> str:
+    return (
+        "<b>🔔 Live Price, Stop &amp; Target Alerts</b>\n\n"
+        "Checked automatically during market hours and pushed here once when triggered.\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>/alert RELIANCE 1250</code> (auto stop/target vs CMP)\n"
+        "• <code>/alert TSLA stop 355</code> or <code>/alert NVDA target 150</code>\n"
+        "• <code>/alert INFY pct:3</code> (±3% move from prev close)\n"
+        "• <code>/alert plan</code> (add Stop &amp; Target from active /tradeplan)\n"
+        "• <code>/alert list</code>  |  <code>/alert clear</code>\n\n"
+        "<i>Tap an action below or reply directly with an alert rule:</i>"
+    )
+
+
+def _alert_help_markup() -> InlineKeyboardMarkup:
+    return _back_to_menu_keyboard(
+        [
+            [
+                InlineKeyboardButton("📌 Alert Active Plan", callback_data="run:alertplan:"),
+                InlineKeyboardButton("📋 View Alerts", callback_data="run:alertlist"),
+            ],
+            [
+                InlineKeyboardButton("🧹 Clear All Alerts", callback_data="run:alertclear"),
+            ],
+        ]
+    )
+
+
+async def _execute_daytrade_hub(target_msg: Message, user_id: Optional[int] = None) -> None:
+    clock = await asyncio.to_thread(market_clock_summary)
+    cfg = await asyncio.to_thread(get_or_create_trader_config, user_id)
+    plan = await asyncio.to_thread(get_latest_trader_plan, user_id)
+    alerts = await asyncio.to_thread(get_active_price_alerts, user_id)
+    in_icon = "🟢" if clock["india_open"] else "🔴"
+    us_icon = "🟢" if clock["us_open"] else "🔴"
+    lines = [
+        "<b>⚡ Arth-AI Day-Trader Hub</b>",
+        "<i>Scan setups → Plan entry/stop/target → 10,000-replay Time Machine → Size &amp; Risk Gate → Paper / Alerts</i>\n",
+        f"{in_icon} <b>India (NSE/BSE):</b> {_esc(clock['india_status'])}",
+        f"{us_icon} <b>US (Nasdaq/NYSE):</b> {_esc(clock['us_status'])}\n",
+        f"💼 <b>Risk Rules:</b> India Budget ₹{cfg.budget_inr:,.0f} (Max Risk ₹{cfg.max_loss_inr:,.0f}/trade) | "
+        f"US Budget ${cfg.budget_usd:,.0f} (Max Risk ${cfg.max_loss_usd:,.0f}/trade)",
+        f"🔔 <b>Active Alerts:</b> {len(alerts)}",
+    ]
+    active_sym: Optional[str] = None
+    if plan is not None:
+        active_sym = plan.symbol
+        cur = currency_symbol_for_ticker(plan.symbol)
+        lines.append(
+            f"📐 <b>Active Plan:</b> <code>{_esc(plan.symbol)}</code> Entry {cur} {plan.entry_price:,.2f} | "
+            f"Stop {cur} {plan.stop_price:,.2f} | Target {cur} {plan.target_price:,.2f} ({plan.reward_risk:.2f}R)"
+        )
+    lines.append("\n<i>Not financial advice. Paper trading &amp; simulation workflow only.</i>")
+    await target_msg.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        reply_markup=_daytrade_hub_keyboard(active_sym=active_sym),
+    )
+
+
+async def _execute_scan(target_msg: Message, args: list[str]) -> None:
+    raw_mode = (args[0] if args else "india").strip().lower()
+    orb = raw_mode == "orb" or (len(args) > 1 and args[1].lower() == "orb")
+    scope_arg = "all" if raw_mode == "orb" and len(args) == 1 else raw_mode
+    custom_syms: Optional[list[str]] = None
+    if scope_arg not in {"india", "us", "usa", "nasdaq", "all", "both", "global", "orb"}:
+        custom_syms = [s.strip() for s in ",".join(args).split(",") if s.strip()]
+        scope_arg = "custom"
+
+    scan_label = "Intraday ORB" if orb else f"Daily Setups ({scope_arg.upper()})"
+    status_msg = await target_msg.reply_text(
+        f"🔎 Scanning <b>{_esc(scan_label)}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        res = await asyncio.to_thread(scan_day_trade_setups, scope_arg, custom_syms, orb)
+        lines = [
+            f"<b>📊 Chart Scanner — {_esc(res['scope'])}</b>",
+            f"<i>Scanned {res['scanned_count']}/{res['universe_count']} charts ({'Opening-Range Breakout' if orb else '20D Breakout / Bull Flag / MA20 / RSI'})</i>\n",
+        ]
+        hits = res.get("hits") or []
+        plan_buttons: list[InlineKeyboardButton] = []
+        if orb:
+            if not hits:
+                lines.append("⚪ No completed Opening-Range Breakouts matched in the latest session.")
+            else:
+                lines.append(f"<b>🔥 {len(hits)} Opening-Range Breakouts:</b>")
+                for h in hits[:8]:
+                    c = h["currency"]
+                    lines.append(
+                        f"• <b>{_esc(h['symbol'])}</b> @ {c} {h['trigger_price']:,.2f} (+{h['pct_over']:.2f}% over OR {c} {h['or_high']:,.2f}) — <i>{_esc(h['trigger_time'])}</i>"
+                    )
+                    if len(plan_buttons) < 3:
+                        plan_buttons.append(InlineKeyboardButton(f"📐 {h['symbol'][:12]}", callback_data=f"run:tradeplan:{h['symbol'][:24]}"))
+        else:
+            if hits:
+                lines.append(f"<b>🎯 {len(hits)} Rule Matches:</b>")
+                for h in hits[:8]:
+                    c = h["currency"]
+                    tags = ", ".join(h["setups"])
+                    rsi_s = f" | RSI {h['rsi']}" if h.get("rsi") is not None else ""
+                    lines.append(
+                        f"• <b>{_esc(h['symbol'])}</b>: {c} {h['price']:,.2f} ({h['chg_pct']:+.2f}%{rsi_s}) → <code>{_esc(tags)}</code>"
+                    )
+                    if len(plan_buttons) < 3:
+                        plan_buttons.append(InlineKeyboardButton(f"📐 {h['symbol'][:12]}", callback_data=f"run:tradeplan:{h['symbol'][:24]}"))
+            else:
+                lines.append("⚪ No strict 20D/Bull-Flag/Oversold rule setups triggered today.")
+            movers = res.get("top_movers") or []
+            if movers:
+                lines.append("\n<b>⚡ Top Active Movers:</b>")
+                for m in movers[:4]:
+                    c = m["currency"]
+                    lines.append(f"• <b>{_esc(m['symbol'])}</b>: {c} {m['price']:,.2f} ({m['chg_pct']:+.2f}%)")
+                    if len(plan_buttons) < 3:
+                        plan_buttons.append(InlineKeyboardButton(f"📐 {m['symbol'][:12]}", callback_data=f"run:tradeplan:{m['symbol'][:24]}"))
+
+        extra_rows: list[list[InlineKeyboardButton]] = []
+        if plan_buttons:
+            extra_rows.append(plan_buttons)
+        extra_rows.append(
+            [
+                InlineKeyboardButton("🇮🇳 India Daily", callback_data="run:scan:india"),
+                InlineKeyboardButton("🇺🇸 US Daily", callback_data="run:scan:us"),
+                InlineKeyboardButton("⚡ ORB Scan", callback_data="run:scan:orb"),
+            ]
+        )
+        await status_msg.edit_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(extra_rows),
+        )
+    except Exception as exc:
+        logger.exception("/scan failed")
+        await status_msg.edit_text(
+            f"❌ Scan failed: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_daytrade_hub_keyboard(),
+        )
+
+
+def _format_tradeplan_message(plan: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    sym = plan["symbol"]
+    c = plan["currency"]
+    st = plan["entry_status"]
+    st_icon = "🟢" if st == "TRIGGERED" else ("🟡" if st in {"WAITING", "RANGE_FORMING"} else "⚪")
+    lines = [
+        f"<b>📐 Trade Plan — {_esc(sym)}</b> ({_esc(plan['session_date'])})",
+        f"{st_icon} <b>Entry Status:</b> {_esc(st)}  |  <i>{_esc(plan['market_status'])}</i>\n",
+        f"<b>Opening Range (15m):</b> {c} {plan['or_low']:,.2f} – {c} {plan['or_high']:,.2f} (Mid: {c} {plan['or_mid']:,.2f})",
+        f"• <b>Planned Entry:</b> <b>{c} {plan['entry_price']:,.2f}</b> <i>({_esc(plan['entry_time'])})</i>",
+        f"• <b>Stop Loss ({_esc(plan['stop_rule'])}):</b> <b>{c} {plan['stop_price']:,.2f}</b> (-{c} {plan['risk_per_share']:,.2f}/sh)",
+        f"• <b>Target ({plan['target_r']:g}R):</b> <b>{c} {plan['target_price']:,.2f}</b> (+{c} {(plan['target_price'] - plan['entry_price']):,.2f}/sh)",
+        f"• <b>Reward : Risk:</b> <b>{plan['reward_risk']:.2f} : 1</b>  |  <b>Flat By:</b> {_esc(plan['flat_by'])}",
+        "\n<i>Saved to your active Day-Trader Plan. A stop is a plan, not a guarantee.</i>",
+    ]
+    safe = sym[:24]
+    buttons = [
+        [
+            InlineKeyboardButton("⏳ Run Time Machine (10K)", callback_data=f"run:tm:{safe}"),
+            InlineKeyboardButton("⚖️ Size & Risk Check", callback_data=f"run:risk:{safe}"),
+        ],
+        [
+            InlineKeyboardButton("🔔 Set Stop & Target Alerts", callback_data=f"run:alertplan:{safe}"),
+            InlineKeyboardButton("📰 Ticker News", callback_data=f"run:daynews:{safe}"),
+        ],
+    ]
+    return "\n".join(lines), _back_to_menu_keyboard(buttons)
+
+
+async def _execute_tradeplan(target_msg: Message, args: list[str], user_id: Optional[int] = None) -> None:
+    if not args:
+        await target_msg.reply_text(
+            _tradeplan_usage_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_tradeplan_help_markup(),
+        )
+        return
+    raw_sym = args[0]
+    stop_rule = args[1] if len(args) >= 2 else "or-mid"
+    target_spec = args[2] if len(args) >= 3 else "2R"
+    status_msg = await target_msg.reply_text(
+        f"📐 Building Entry &amp; Exit Plan for <b>{_esc(raw_sym.upper())}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        plan = await asyncio.to_thread(
+            analyze_entry_and_build_plan,
+            raw_sym,
+            stop_rule=stop_rule,
+            target_spec=target_spec,
+        )
+        await asyncio.to_thread(
+            save_trader_plan,
+            telegram_user_id=user_id,
+            symbol=plan["symbol"],
+            market=plan["market"],
+            session_date=plan["session_date"],
+            setup_type=plan["setup_type"],
+            entry_price=plan["entry_price"],
+            stop_price=plan["stop_price"],
+            stop_rule=plan["stop_rule"],
+            target_price=plan["target_price"],
+            target_r=plan["target_r"],
+            risk_per_share=plan["risk_per_share"],
+            reward_risk=plan["reward_risk"],
+            or_high=plan["or_high"],
+            or_low=plan["or_low"],
+            flat_by=plan["flat_by"],
+        )
+        text, markup = _format_tradeplan_message(plan)
+        await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except Exception as exc:
+        logger.exception("/tradeplan failed for %s", raw_sym)
+        await status_msg.edit_text(
+            f"❌ Could not build trade plan for <b>{_esc(raw_sym.upper())}</b>: {_esc(exc)}\n\n"
+            "Example: <code>/tradeplan RELIANCE</code> or <code>/tradeplan TSLA pct:1.5 2R</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_tradeplan_help_markup(),
+        )
+
+
+async def _execute_timemachine(target_msg: Message, args: list[str], user_id: Optional[int] = None) -> None:
+    sym_arg = args[0] if args else None
+    status_msg = await target_msg.reply_text(
+        f"⏳ Running <b>Time Machine</b> (10,000 intraday replays + 60D history)...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        resolved = resolve_ticker(sym_arg) if sym_arg else None
+        saved_plan = await asyncio.to_thread(get_latest_trader_plan, user_id, resolved)
+        if saved_plan is None:
+            if not sym_arg:
+                await status_msg.edit_text(
+                    "No saved active trade plan found yet.\n\n"
+                    "Try <code>/timemachine RELIANCE</code> or <code>/tradeplan TSLA</code> first.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_timemachine_help_markup(),
+                )
+                return
+            plan_dict = await asyncio.to_thread(analyze_entry_and_build_plan, sym_arg)
+            saved_plan = await asyncio.to_thread(
+                save_trader_plan,
+                telegram_user_id=user_id,
+                symbol=plan_dict["symbol"],
+                market=plan_dict["market"],
+                session_date=plan_dict["session_date"],
+                setup_type=plan_dict["setup_type"],
+                entry_price=plan_dict["entry_price"],
+                stop_price=plan_dict["stop_price"],
+                stop_rule=plan_dict["stop_rule"],
+                target_price=plan_dict["target_price"],
+                target_r=plan_dict["target_r"],
+                risk_per_share=plan_dict["risk_per_share"],
+                reward_risk=plan_dict["reward_risk"],
+                or_high=plan_dict["or_high"],
+                or_low=plan_dict["or_low"],
+                flat_by=plan_dict["flat_by"],
+            )
+
+        tm = await asyncio.to_thread(
+            run_time_machine,
+            symbol=saved_plan.symbol,
+            entry=saved_plan.entry_price,
+            stop=saved_plan.stop_price,
+            target=saved_plan.target_price,
+            stop_rule=saved_plan.stop_rule,
+            target_r=saved_plan.target_r,
+            replays=10000,
+        )
+        await asyncio.to_thread(save_plan_timemachine, saved_plan.id, {
+            "target_first_pct": tm["target_first_pct"],
+            "stop_first_pct": tm["stop_first_pct"],
+            "neither_pct": tm["neither_pct"],
+            "avg_r": tm["avg_r"],
+            "verdict": tm["verdict"],
+        })
+
+        chart_buf = await asyncio.to_thread(generate_timemachine_fan_chart, tm)
+        c = tm["currency"]
+        caption = (
+            f"<b>⏳ Time Machine — {_esc(tm['symbol'])}</b>\n"
+            f"Entry {c} {tm['entry']:,.2f} | Stop {c} {tm['stop']:,.2f} | Target {c} {tm['target']:,.2f} ({tm['target_r']:g}R)\n\n"
+            f"<b>10,000 Replays ({tm['sessions_used']} full sessions):</b>\n"
+            f"• 🎯 Target First: <b>{tm['target_first_pct']:.1f}%</b>  |  🛑 Stop First: <b>{tm['stop_first_pct']:.1f}%</b>\n"
+            f"• ⏳ Open at Close: {tm['neither_pct']:.1f}%  |  Green at Close: {tm['green_pct']:.1f}%\n"
+            f"• Avg R: <b>{tm['avg_r']:+.2f}R</b>  |  Close 5–95%: {c} {tm['close_p5']:,.2f} – {c} {tm['close_p95']:,.2f}\n\n"
+            f"<b>60D Real History ({tm['hist_fired']}/{tm['hist_sessions']} ORB triggers):</b>\n"
+            f"• Targets: {tm['hist_target']}  |  Stops: {tm['hist_stop']}  |  Neither: {tm['hist_neither']}  |  Avg: {tm['hist_avg_r']:+.2f}R\n\n"
+            f"<b>Verdict:</b> {_esc(tm['verdict'])} (Break-even at {tm['target_r']:g}R = {tm['breakeven_win_pct']:.1f}%)"
+        )
+        if tm.get("proxy_note"):
+            caption += f"\n<i>{_esc(tm['proxy_note'])}</i>"
+        if len(caption) > 1020:
+            caption = caption[:1015] + "..."
+
+        safe = tm["symbol"][:24]
+        buttons = _back_to_menu_keyboard(
+            [
+                [
+                    InlineKeyboardButton("⚖️ Size & Risk Check", callback_data=f"run:risk:{safe}"),
+                    InlineKeyboardButton("🔔 Set Plan Alerts", callback_data=f"run:alertplan:{safe}"),
+                ]
+            ]
+        )
+        await target_msg.reply_photo(
+            photo=chart_buf,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=buttons,
+        )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.exception("/timemachine failed")
+        await status_msg.edit_text(
+            f"❌ Time Machine error: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_timemachine_help_markup(),
+        )
+
+
+async def _execute_risk_check(
+    target_msg: Message,
+    args: list[str],
+    user_id: Optional[int] = None,
+) -> None:
+    try:
+        sym_filter = resolve_ticker(args[0]) if (args and not args[0].replace(".", "").isdigit()) else None
+        plan = await asyncio.to_thread(get_latest_trader_plan, user_id, sym_filter)
+        if plan is None:
+            if sym_filter:
+                plan_dict = await asyncio.to_thread(analyze_entry_and_build_plan, sym_filter)
+                plan = await asyncio.to_thread(
+                    save_trader_plan,
+                    telegram_user_id=user_id,
+                    symbol=plan_dict["symbol"],
+                    market=plan_dict["market"],
+                    session_date=plan_dict["session_date"],
+                    setup_type=plan_dict["setup_type"],
+                    entry_price=plan_dict["entry_price"],
+                    stop_price=plan_dict["stop_price"],
+                    stop_rule=plan_dict["stop_rule"],
+                    target_price=plan_dict["target_price"],
+                    target_r=plan_dict["target_r"],
+                    risk_per_share=plan_dict["risk_per_share"],
+                    reward_risk=plan_dict["reward_risk"],
+                    or_high=plan_dict["or_high"],
+                    or_low=plan_dict["or_low"],
+                    flat_by=plan_dict["flat_by"],
+                )
+            else:
+                await target_msg.reply_text(
+                    "No active trade plan found. Run <code>/tradeplan RELIANCE</code> or <code>/risk RELIANCE</code> first.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_tradeplan_help_markup(),
+                )
+                return
+
+        cfg = await asyncio.to_thread(get_or_create_trader_config, user_id)
+        today_str = datetime.now(market_spec(plan.market).tz).date().isoformat()
+        today_orders = await asyncio.to_thread(get_paper_orders, user_id, today_str)
+        fresh_cmp, _, _ = await asyncio.to_thread(fetch_live_price, plan.symbol)
+        res = await asyncio.to_thread(
+            size_and_check_risk,
+            plan=plan,
+            cfg=cfg,
+            today_orders=today_orders,
+            fresh_price=fresh_cmp,
+            enforce_market_window=False,
+        )
+
+        c = res["currency"]
+        v_icon = "✅" if res["verdict"] == "PASS" else "⛔"
+        lines = [
+            f"<b>⚖️ Position Size &amp; Risk Check — {_esc(res['symbol'])}</b>",
+            f"{v_icon} <b>Verdict: {_esc(res['verdict'])}</b>\n",
+            f"• <b>Suggested Size:</b> <b>{res['qty']} shares</b> (Order Value: {c} {res['order_value']:,.2f})",
+            f"• <b>Entry Basis:</b> {c} {res['entry_price']:,.2f}  |  Stop: {c} {res['stop_loss']:,.2f}  |  Target: {c} {res['take_profit']:,.2f}",
+            f"• <b>Max Loss at Stop:</b> {c} {res['max_loss_at_stop']:,.2f} (Limit: {c} {res['max_loss_limit']:,.2f})",
+            f"• <b>Potential Profit:</b> +{c} {res['potential_profit']:,.2f} ({res['reward_risk']:.2f}:1 R:R)",
+            f"• <b>Capped By:</b> <code>{_esc(res['limiting_factor'])}</code>  |  Today's Trades: {res['trades_today']}/{res['max_trades_per_day']}",
+            f"• <b>Daily Risk Used:</b> {c} {res['daily_loss_used']:,.2f} / {c} {res['daily_loss_limit']:,.2f}",
+        ]
+        if res["blocks"]:
+            lines.append("\n<b>⛔ Blocked Reasons:</b>")
+            for b in res["blocks"]:
+                lines.append(f"• {_esc(b)}")
+        if res["warnings"]:
+            lines.append("\n<b>⚠️ Notes:</b>")
+            for w in res["warnings"]:
+                lines.append(f"• {_esc(w)}")
+        lines.append("\n<i>Customize rules: <code>/rules IN 100000 1500</code> or <code>/rules US 5000 50</code></i>")
+
+        buttons: list[list[InlineKeyboardButton]] = []
+        safe = res["symbol"][:24]
+        if res["verdict"] == "PASS":
+            buttons.append([InlineKeyboardButton(f"📝 Log Paper Bracket ({res['qty']} sh)", callback_data=f"run:paperbuy:{safe}")])
+        buttons.append([InlineKeyboardButton("🔔 Set Plan Stop/Target Alerts", callback_data=f"run:alertplan:{safe}")])
+        await target_msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_back_to_menu_keyboard(buttons))
+    except Exception as exc:
+        logger.exception("/risk failed")
+        await target_msg.reply_text(
+            f"❌ Risk check error: {_esc(exc)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_daytrade_hub_keyboard(),
+        )
+
+
+async def _execute_paper_buy(target_msg: Message, symbol: str, user_id: Optional[int] = None) -> None:
+    try:
+        plan = await asyncio.to_thread(get_latest_trader_plan, user_id, symbol)
+        if plan is None:
+            await target_msg.reply_text("❌ No active trade plan for that symbol.", reply_markup=_daytrade_hub_keyboard())
+            return
+        cfg = await asyncio.to_thread(get_or_create_trader_config, user_id)
+        today_str = datetime.now(market_spec(plan.market).tz).date().isoformat()
+        today_orders = await asyncio.to_thread(get_paper_orders, user_id, today_str)
+        fresh_cmp, _, _ = await asyncio.to_thread(fetch_live_price, plan.symbol)
+        res = await asyncio.to_thread(
+            size_and_check_risk,
+            plan=plan,
+            cfg=cfg,
+            today_orders=today_orders,
+            fresh_price=fresh_cmp,
+            enforce_market_window=False,
+        )
+        if res["verdict"] != "PASS":
+            await target_msg.reply_text(
+                f"⛔ Order blocked by Risk Manager: {_esc('; '.join(res['blocks']))}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_daytrade_hub_keyboard(),
+            )
+            return
+
+        order = await asyncio.to_thread(
+            add_paper_order,
+            telegram_user_id=user_id,
+            symbol=res["symbol"],
+            market=res["market"],
+            qty=res["qty"],
+            entry_price=res["entry_price"],
+            stop_loss=res["stop_loss"],
+            take_profit=res["take_profit"],
+            max_loss_amount=res["max_loss_at_stop"],
+            reward_risk=res["reward_risk"],
+            trade_date=today_str,
+            notes="Paper bracket via Arth-AI Day-Trader",
+        )
+        c = res["currency"]
+        await target_msg.reply_text(
+            f"✅ <b>Paper Bracket Order Logged (#{order.id})</b>\n\n"
+            f"• <b>BUY {order.qty} {_esc(order.symbol)}</b> @ {c} {order.entry_price:,.2f}\n"
+            f"• <b>Stop-Loss:</b> {c} {order.stop_loss:,.2f} (Max Loss: {c} {order.max_loss_amount:,.2f})\n"
+            f"• <b>Take-Profit:</b> {c} {order.take_profit:,.2f} ({order.reward_risk:.2f}:1 R:R)\n"
+            f"• <i>Paper ledger updated — no live brokerage order sent.</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_to_menu_keyboard(
+                [
+                    [
+                        InlineKeyboardButton("🔔 Alert Stop & Target", callback_data=f"run:alertplan:{order.symbol[:24]}"),
+                        InlineKeyboardButton("📝 Paper Ledger", callback_data="cmd:paper"),
+                    ]
+                ]
+            ),
+        )
+    except Exception as exc:
+        logger.exception("Paper buy failed")
+        await target_msg.reply_text(f"❌ Could not log paper order: {_esc(exc)}", parse_mode=ParseMode.HTML)
+
+
+async def _execute_paper_ledger(target_msg: Message, user_id: Optional[int] = None) -> None:
+    orders = await asyncio.to_thread(get_paper_orders, user_id, None, 10)
+    if not orders:
+        await target_msg.reply_text(
+            "📭 No paper day-trade orders logged yet.\n\nRun <code>/tradeplan RELIANCE</code> → <code>/risk</code> to log your first paper bracket.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_daytrade_hub_keyboard(),
+        )
+        return
+    lines = ["<b>📝 Paper Bracket Order Ledger (Latest 10)</b>\n"]
+    for o in orders:
+        c = currency_symbol_for_ticker(o.symbol)
+        lines.append(
+            f"• <b>#{o.id} BUY {o.qty} {_esc(o.symbol)}</b> ({_esc(o.trade_date)})\n"
+            f"   Entry {c} {o.entry_price:,.2f} | SL {c} {o.stop_loss:,.2f} | TP {c} {o.take_profit:,.2f} (Max Risk {c} {o.max_loss_amount:,.2f})"
+        )
+    await target_msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_daytrade_hub_keyboard())
+
+
+async def _execute_alert_from_plan(target_msg: Message, raw_sym: str, user_id: Optional[int] = None) -> None:
+    sym = resolve_ticker(raw_sym) if raw_sym else None
+    plan = await asyncio.to_thread(get_latest_trader_plan, user_id, sym)
+    if plan is None:
+        await target_msg.reply_text(
+            "No active trade plan found to create alerts from. Run <code>/tradeplan RELIANCE</code> first.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_alert_help_markup(),
+        )
+        return
+    await asyncio.to_thread(
+        add_price_alert,
+        telegram_user_id=user_id,
+        symbol=plan.symbol,
+        rule_type="stop",
+        target_value=plan.stop_price,
+        label=f"Plan Stop ({plan.stop_rule})",
+    )
+    await asyncio.to_thread(
+        add_price_alert,
+        telegram_user_id=user_id,
+        symbol=plan.symbol,
+        rule_type="target",
+        target_value=plan.target_price,
+        label=f"Plan Target ({plan.target_r:g}R)",
+    )
+    c = currency_symbol_for_ticker(plan.symbol)
+    await target_msg.reply_text(
+        f"🔔 <b>Plan Alerts Armed for {_esc(plan.symbol)}</b>\n\n"
+        f"• 🛑 Stop Alert: ≤ {c} {plan.stop_price:,.2f}\n"
+        f"• 🎯 Target Alert: ≥ {c} {plan.target_price:,.2f}\n\n"
+        "<i>You'll receive a Telegram push here as soon as either hits during market hours.</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_alert_help_markup(),
+    )
+
+
+async def _execute_alert_command(target_msg: Message, args: list[str], user_id: Optional[int] = None) -> None:
+    if not args:
+        await target_msg.reply_text(_alert_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_alert_help_markup())
+        return
+    head = args[0].strip().lower()
+    if head == "list":
+        alerts = await asyncio.to_thread(get_active_price_alerts, user_id)
+        if not alerts:
+            await target_msg.reply_text("🔕 No active price alerts set.", reply_markup=_alert_help_markup())
+            return
+        lines = [f"<b>🔔 Active Price Alerts ({len(alerts)})</b>\n"]
+        for a in alerts[:20]:
+            c = currency_symbol_for_ticker(a.symbol)
+            if a.rule_type == "pct_move":
+                cond = f"±{a.target_value:.1f}% move"
+            elif a.rule_type in {"stop", "below"}:
+                cond = f"≤ {c} {a.target_value:,.2f} (stop)"
+            else:
+                cond = f"≥ {c} {a.target_value:,.2f} (target)"
+            lbl = f" — <i>{_esc(a.label)}</i>" if a.label else ""
+            lines.append(f"• <b>{_esc(a.symbol)}</b>: {cond}{lbl}")
+        await target_msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_alert_help_markup())
+        return
+
+    if head == "clear":
+        sym_target = resolve_ticker(args[1]) if len(args) > 1 else None
+        cleared = await asyncio.to_thread(clear_user_price_alerts, user_id, sym_target)
+        await target_msg.reply_text(f"🧹 Cleared {cleared} active alert(s).", reply_markup=_alert_help_markup())
+        return
+
+    if head == "plan":
+        await _execute_alert_from_plan(target_msg, args[1] if len(args) > 1 else "", user_id=user_id)
+        return
+
+    # /alert <SYMBOL> [stop|target|above|below|pct:X] <VALUE>
+    sym = resolve_ticker(args[0])
+    if len(args) < 2:
+        await target_msg.reply_text(
+            "Provide a target price or percentage, e.g. <code>/alert RELIANCE 1250</code> or <code>/alert TSLA pct:3</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_alert_help_markup(),
+        )
+        return
+
+    c = currency_symbol_for_ticker(sym)
+    cmp_val, prev_val, _ = await asyncio.to_thread(fetch_live_price, sym)
+    second = args[1].strip().lower()
+    if second.startswith("pct:"):
+        pct = abs(float(second.split(":", 1)[1]))
+        await asyncio.to_thread(
+            add_price_alert,
+            telegram_user_id=user_id,
+            symbol=sym,
+            rule_type="pct_move",
+            target_value=pct,
+            reference_price=prev_val or cmp_val,
+            label=f"±{pct:.1f}% move",
+        )
+        await target_msg.reply_text(
+            f"🔔 Armed ±{pct:.1f}% move alert on <b>{_esc(sym)}</b>.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_alert_help_markup(),
+        )
+        return
+
+    if second in {"stop", "below", "target", "above"}:
+        if len(args) < 3:
+            raise ValueError("Missing price value.")
+        rule_type = second
+        price_val = float(args[2])
+    else:
+        price_val = float(args[1])
+        if cmp_val is not None and price_val < cmp_val:
+            rule_type = "stop"
+        else:
+            rule_type = "target"
+
+    await asyncio.to_thread(
+        add_price_alert,
+        telegram_user_id=user_id,
+        symbol=sym,
+        rule_type=rule_type,
+        target_value=price_val,
+        reference_price=cmp_val,
+    )
+    cmp_str = f" (Current CMP: {c} {cmp_val:,.2f})" if cmp_val else ""
+    dir_str = "≤ Stop/Below" if rule_type in {"stop", "below"} else "≥ Target/Above"
+    await target_msg.reply_text(
+        f"🔔 Armed <b>{_esc(sym)}</b> {dir_str} <b>{c} {price_val:,.2f}</b>{cmp_str}.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_alert_help_markup(),
+    )
+
+
+async def _execute_daynews(target_msg: Message, raw_symbol: str) -> None:
+    status_msg = await target_msg.reply_text(
+        f"📰 Fetching headlines for <b>{_esc(raw_symbol.upper())}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        data = await asyncio.to_thread(fetch_symbol_news_headlines, raw_symbol, 5)
+        c = data["currency"]
+        p_str = f"{c} {data['price']:,.2f} ({data['chg_pct']:+.2f}%)" if data.get("price") else "N/A"
+        lines = [f"<b>📰 News — {_esc(data['symbol'])}</b> ({p_str})\n"]
+        if data["headlines"]:
+            for h in data["headlines"]:
+                lines.append(f"• <b>{_esc(h['title'])}</b>\n   <i>{_esc(h['published'])}</i>")
+        else:
+            lines.append("⚪ No recent headlines returned from feed.")
+        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_daytrade_hub_keyboard(data["symbol"]))
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ News lookup failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+
+
+async def _execute_earnings(target_msg: Message, raw_ticker: str) -> None:
+    status_msg = await target_msg.reply_text(
+        f"🏛️ Querying SEC EDGAR financials for <b>{_esc(raw_ticker.upper())}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        res = await asyncio.to_thread(fetch_sec_earnings_summary, raw_ticker)
+        lines = [f"<b>🏛️ SEC EDGAR Earnings — {_esc(res['company_name'])} ({_esc(res['symbol'])})</b>\n"]
+        for q in res["quarters"]:
+            rev = f"${q['revenue_m']:,.1f}M" if q["revenue_m"] is not None else "N/A"
+            net = f"${q['net_income_m']:,.1f}M" if q["net_income_m"] is not None else "N/A"
+            mar = f" ({q['net_margin_pct']:.1f}% margin)" if q["net_margin_pct"] is not None else ""
+            eps = f" | EPS ${q['eps_diluted']:.2f}" if q["eps_diluted"] is not None else ""
+            lines.append(f"• <b>{_esc(q['period'])}:</b> Rev {rev} | Net {net}{mar}{eps}")
+        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_daytrade_hub_keyboard(res["symbol"]))
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ Earnings lookup failed: {_esc(exc)}", parse_mode=ParseMode.HTML)
+
+
+async def _execute_pelosi(target_msg: Message, member: str = "Pelosi") -> None:
+    status_msg = await target_msg.reply_text(
+        f"🏛️ Checking House Clerk STOCK Act PTR filings for <b>{_esc(member)}</b>...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        rows = await asyncio.to_thread(fetch_congress_ptr_filings, member, 8)
+        if not rows:
+            await status_msg.edit_text(f"No recent PTR filings matched '{_esc(member)}'.", reply_markup=_daytrade_hub_keyboard())
+            return
+        lines = [f"<b>🏛️ Congress STOCK Act PTR Filings ({_esc(member.title())})</b>\n"]
+        for r in rows:
+            lines.append(
+                f"• <b>{_esc(r['name'])}</b> ({_esc(r['district'])}) — Filed <b>{_esc(r['filing_date'])}</b>\n"
+                f"   <a href=\"{_esc(r['pdf_url'])}\">📄 PTR Doc #{_esc(r['doc_id'])}</a>"
+            )
+        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=_daytrade_hub_keyboard())
+    except Exception as exc:
+        await status_msg.edit_text(f"❌ Pelosi tracker error: {_esc(exc)}", parse_mode=ParseMode.HTML)
+
+
+@authorized_only
+async def daytrade_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _set_awaiting(context, None)
+    await _execute_daytrade_hub(update.effective_message, user_id=getattr(update.effective_user, "id", None))
+
+
+@authorized_only
+async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _set_awaiting(context, None)
+    await _execute_scan(update.effective_message, list(context.args or []))
+
+
+@authorized_only
+async def tradeplan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if not args:
+        _set_awaiting(context, "tradeplan")
+        await update.effective_message.reply_text(_tradeplan_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_tradeplan_help_markup())
+        return
+    _set_awaiting(context, None)
+    await _execute_tradeplan(update.effective_message, args, user_id=getattr(update.effective_user, "id", None))
+
+
+@authorized_only
+async def timemachine_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _set_awaiting(context, None)
+    await _execute_timemachine(update.effective_message, list(context.args or []), user_id=getattr(update.effective_user, "id", None))
+
+
+@authorized_only
+async def risk_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _set_awaiting(context, None)
+    await _execute_risk_check(update.effective_message, list(context.args or []), user_id=getattr(update.effective_user, "id", None))
+
+
+@authorized_only
+async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Configure day-trading budget and max risk per trade: /rules IN 100000 1500 or /rules US 5000 50."""
+    _set_awaiting(context, None)
+    uid = getattr(update.effective_user, "id", None)
+    args = list(context.args or [])
+    if len(args) < 3:
+        cfg = await asyncio.to_thread(get_or_create_trader_config, uid)
+        await update.effective_message.reply_text(
+            "<b>⚙️ Day-Trader Budget &amp; Risk Rules</b>\n\n"
+            f"• India: Budget ₹{cfg.budget_inr:,.0f} | Max Loss/Trade ₹{cfg.max_loss_inr:,.0f}\n"
+            f"• US: Budget ${cfg.budget_usd:,.0f} | Max Loss/Trade ${cfg.max_loss_usd:,.0f}\n"
+            f"• Cash Buffer: {cfg.cash_buffer_pct:.0f}% | Max Position: {cfg.max_position_pct:.0f}% | Min R:R: {cfg.min_reward_risk:.1f}\n\n"
+            "<b>Update like this:</b>\n"
+            "• <code>/rules IN 100000 1500</code>\n"
+            "• <code>/rules US 5000 50</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_daytrade_hub_keyboard(),
+        )
+        return
+    mkt = args[0].strip().upper()
+    budget_val = float(args[1])
+    max_loss_val = float(args[2])
+    if mkt in {"IN", "INR", "INDIA"}:
+        await asyncio.to_thread(update_trader_config, uid, budget_inr=budget_val, max_loss_inr=max_loss_val)
+        label = f"India: Budget ₹{budget_val:,.0f}, Max Loss ₹{max_loss_val:,.0f}"
+    else:
+        await asyncio.to_thread(update_trader_config, uid, budget_usd=budget_val, max_loss_usd=max_loss_val)
+        label = f"US: Budget ${budget_val:,.0f}, Max Loss ${max_loss_val:,.0f}"
+    await update.effective_message.reply_text(f"✅ Updated {_esc(label)}", parse_mode=ParseMode.HTML, reply_markup=_daytrade_hub_keyboard())
+
+
+@authorized_only
+async def alert_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if not args:
+        _set_awaiting(context, "alert")
+        await update.effective_message.reply_text(_alert_usage_text(), parse_mode=ParseMode.HTML, reply_markup=_alert_help_markup())
+        return
+    _set_awaiting(context, None)
+    try:
+        await _execute_alert_command(update.effective_message, args, user_id=getattr(update.effective_user, "id", None))
+    except Exception as exc:
+        await update.effective_message.reply_text(f"⚠️ Invalid alert input: {_esc(exc)}", parse_mode=ParseMode.HTML, reply_markup=_alert_help_markup())
+
+
+@authorized_only
+async def paper_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _set_awaiting(context, None)
+    await _execute_paper_ledger(update.effective_message, user_id=getattr(update.effective_user, "id", None))
+
+
+@authorized_only
+async def daynews_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if not args:
+        _set_awaiting(context, "daynews")
+        await update.effective_message.reply_text("Reply with a ticker symbol for news, e.g. <code>RELIANCE</code> or <code>TSLA</code>.", parse_mode=ParseMode.HTML)
+        return
+    _set_awaiting(context, None)
+    await _execute_daynews(update.effective_message, args[0])
+
+
+@authorized_only
+async def earnings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if not args:
+        _set_awaiting(context, "earnings")
+        await update.effective_message.reply_text("Reply with a US ticker symbol, e.g. <code>TSLA</code> or <code>NVDA</code>.", parse_mode=ParseMode.HTML)
+        return
+    _set_awaiting(context, None)
+    await _execute_earnings(update.effective_message, args[0])
+
+
+@authorized_only
+async def pelosi_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _set_awaiting(context, None)
+    await _execute_pelosi(update.effective_message, " ".join(context.args or []) or "Pelosi")
+
 
 @authorized_only
 async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1641,6 +2717,19 @@ async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await _execute_buy(update.effective_message, parts, user_id=user_id)
     elif awaiting == "tax":
         await _execute_tax(update.effective_message, parts, user_id=user_id)
+    elif awaiting == "tradeplan":
+        await _execute_tradeplan(update.effective_message, parts, user_id=user_id)
+    elif awaiting == "timemachine":
+        await _execute_timemachine(update.effective_message, parts, user_id=user_id)
+    elif awaiting == "alert":
+        try:
+            await _execute_alert_command(update.effective_message, parts, user_id=user_id)
+        except Exception as exc:
+            await update.effective_message.reply_text(f"⚠️ Invalid alert input: {_esc(exc)}", parse_mode=ParseMode.HTML, reply_markup=_alert_help_markup())
+    elif awaiting == "daynews":
+        await _execute_daynews(update.effective_message, parts[0])
+    elif awaiting == "earnings":
+        await _execute_earnings(update.effective_message, parts[0])
 
 
 def register_handlers(application: Application) -> None:
@@ -1661,8 +2750,24 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("buy", buy_command))
     application.add_handler(CommandHandler("portfolio", portfolio_command))
     application.add_handler(CommandHandler("tax", tax_command))
+    application.add_handler(CommandHandler("daytrade", daytrade_command))
+    application.add_handler(CommandHandler("scan", scan_command))
+    application.add_handler(CommandHandler("tradeplan", tradeplan_command))
+    application.add_handler(CommandHandler("entry", tradeplan_command))
+    application.add_handler(CommandHandler("exit", tradeplan_command))
+    application.add_handler(CommandHandler("timemachine", timemachine_command))
+    application.add_handler(CommandHandler("size", risk_command))
+    application.add_handler(CommandHandler("risk", risk_command))
+    application.add_handler(CommandHandler("rules", rules_command))
+    application.add_handler(CommandHandler("alert", alert_command))
+    application.add_handler(CommandHandler("alerts", alert_command))
+    application.add_handler(CommandHandler("paper", paper_command))
+    application.add_handler(CommandHandler("daynews", daynews_command))
+    application.add_handler(CommandHandler("earnings", earnings_command))
+    application.add_handler(CommandHandler("pelosi", pelosi_command))
     application.add_handler(CommandHandler("allow", allow_command))
     application.add_handler(CommandHandler("revoke", revoke_command))
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CallbackQueryHandler(button_callback_handler))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guided_text_handler))
+

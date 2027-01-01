@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 from datetime import datetime
-from typing import Sequence
+from typing import Any, Sequence
 
 import matplotlib
 
@@ -309,3 +309,97 @@ def generate_allocation_donut_chart(
         return buf
     finally:
         plt.close("all")
+
+
+def generate_timemachine_fan_chart(tm_result: dict[str, Any]) -> io.BytesIO:
+    """
+    Render a dark-mode Time Machine Monte Carlo intraday fan chart (5th-95th bands + sample paths)
+    into io.BytesIO without touching disk.
+    """
+    labels = list(tm_result.get("time_labels") or [])
+    bands = tm_result.get("bands") or {}
+    p5 = bands.get("p5") or []
+    p25 = bands.get("p25") or []
+    p50 = bands.get("p50") or []
+    p75 = bands.get("p75") or []
+    p95 = bands.get("p95") or []
+
+    if not labels or not p50:
+        raise ValueError("Time Machine bands must be non-empty.")
+
+    x = np.arange(len(labels))
+    sym = str(tm_result.get("symbol") or "")
+    cur = str(tm_result.get("currency") or "Rs")
+    entry = float(tm_result["entry"])
+    stop = float(tm_result["stop"])
+    target = float(tm_result["target"])
+    sample_paths = tm_result.get("sample_paths") or []
+
+    buf = io.BytesIO()
+    try:
+        fig, ax = plt.subplots(figsize=(10.5, 5.8), dpi=150)
+        fig.patch.set_facecolor(BG_COLOR)
+        ax.set_facecolor(BG_COLOR)
+
+        for path in sample_paths[:50]:
+            if len(path) == len(x):
+                ax.plot(x, path, color="#64748B", linewidth=0.65, alpha=0.14, zorder=1)
+
+        ax.fill_between(x, p5, p95, color=PRICE_COLOR, alpha=0.13, label="5th–95th %ile", zorder=2)
+        ax.fill_between(x, p25, p75, color=PRICE_COLOR, alpha=0.25, label="25th–75th %ile", zorder=3)
+        ax.plot(x, p50, color=PRICE_COLOR, linewidth=2.2, label="Median Path (p50)", zorder=4)
+
+        ax.axhline(target, color=FORECAST_COLOR, linestyle="--", linewidth=1.6, label=f"Target {cur} {target:,.2f}", zorder=5)
+        ax.axhline(entry, color=DMA20_COLOR, linestyle=":", linewidth=1.3, label=f"Entry {cur} {entry:,.2f}", zorder=5)
+        ax.axhline(stop, color=RESISTANCE_COLOR, linestyle="--", linewidth=1.6, label=f"Stop {cur} {stop:,.2f}", zorder=5)
+
+        step = max(1, len(labels) // 6)
+        tick_idx = list(range(0, len(labels), step))
+        if (len(labels) - 1) not in tick_idx:
+            tick_idx.append(len(labels) - 1)
+        ax.set_xticks(tick_idx)
+        ax.set_xticklabels([labels[i] for i in tick_idx], color=MUTED_TEXT_COLOR, fontsize=9)
+        ax.tick_params(axis="y", colors=MUTED_TEXT_COLOR, labelsize=9)
+        ax.grid(color=GRID_COLOR, linestyle="-", linewidth=0.6, alpha=0.6)
+        for spine in ax.spines.values():
+            spine.set_color(GRID_COLOR)
+
+        title = (
+            f"Time Machine: {sym} ({tm_result.get('replays', 10000):,} Replays from {tm_result.get('sessions_used', 0)}D History)"
+        )
+        subtitle = (
+            f"Target First: {tm_result.get('target_first_pct', 0):.1f}%   |   "
+            f"Stop First: {tm_result.get('stop_first_pct', 0):.1f}%   |   "
+            f"Avg R: {tm_result.get('avg_r', 0):+.2f}R"
+        )
+        ax.set_title(title, color=TEXT_COLOR, fontsize=12.5, fontweight="bold", pad=22)
+        ax.text(
+            0.5,
+            1.02,
+            subtitle,
+            transform=ax.transAxes,
+            ha="center",
+            va="bottom",
+            color=DMA20_COLOR,
+            fontsize=10,
+            fontweight="bold",
+        )
+        ax.set_ylabel(f"Price ({cur})", color=MUTED_TEXT_COLOR, fontsize=10)
+
+        legend = ax.legend(
+            loc="upper left",
+            facecolor=SURFACE_COLOR,
+            edgecolor=GRID_COLOR,
+            fontsize=8.5,
+            ncol=2,
+        )
+        for txt in legend.get_texts():
+            txt.set_color(TEXT_COLOR)
+
+        fig.tight_layout()
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor=BG_COLOR)
+        buf.seek(0)
+        return buf
+    finally:
+        plt.close("all")
+

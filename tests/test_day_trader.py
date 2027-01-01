@@ -1,0 +1,261 @@
+"""Unit & integration tests for the Day-Trader engine, Fan Chart, DB state, alerts, and Telegram handlers."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app import database, handlers
+from app.services import charts, day_trader
+
+
+def _make_synthetic_sessions(
+    *,
+    spec: day_trader.MarketSpec,
+    n_days: int = 25,
+    base_price: float = 1200.0,
+) -> dict[str, list[dict]]:
+    sessions: dict[str, list[dict]] = {}
+    start_date = datetime(2026, 11, 15, tzinfo=spec.tz)
+    d = start_date
+    built = 0
+    while built < n_days:
+        if d.weekday() < 5:
+            d_str = d.date().isoformat()
+            bars = []
+            price = base_price + built * 2.0
+            for k in range(spec.expected_5m_bars):
+                bar_min = spec.open_min + k * 5
+                # Opening range bars stay tight; post-OR bar 4 triggers breakout cleanly
+                if k < 3:
+                    o = price
+                    h = price + 4.0
+                    l = price - 3.0
+                    c = price + 1.0
+                elif k == 3:
+                    o = price + 1.0
+                    h = price + 8.0
+                    l = price
+                    c = price + 6.5  # closes cleanly above OR high (+4.0)
+                else:
+                    drift = 0.8 if (built % 2 == 0) else -0.6
+                    o = price + 6.5 + (k - 4) * drift
+                    h = o + 3.5
+                    l = o - 2.5
+                    c = o + drift
+                bars.append(
+                    {
+                        "ts": int(d.replace(hour=bar_min // 60, minute=bar_min % 60).timestamp()),
+                        "date": d_str,
+                        "min": bar_min,
+                        "close_min": bar_min + 5,
+                        "time_label": f"{(bar_min + 5) // 60:02d}:{(bar_min + 5) % 60:02d} {spec.tz_label}",
+                        "open": round(o, 2),
+                        "high": round(h, 2),
+                        "low": round(l, 2),
+                        "close": round(c, 2),
+                        "volume": 50000.0,
+                    }
+                )
+            sessions[d_str] = bars
+            built += 1
+        d += timedelta(days=1)
+    return sessions
+
+
+def test_parse_5m_sessions_india_and_us_and_live_tick_filter():
+    in_spec = day_trader.market_spec("RELIANCE.NS")
+    assert in_spec.market == "IN" and in_spec.expected_5m_bars == 75 and in_spec.currency == "Rs"
+    us_spec = day_trader.market_spec("TSLA")
+    assert us_spec.market == "US" and us_spec.expected_5m_bars == 78 and us_spec.currency == "$"
+
+    # Two valid 5m IST bars (09:15, 09:20) + one off-grid live tick (09:22:31)
+    base_dt = datetime(2026, 12, 24, 9, 15, tzinfo=day_trader.IST_TZ)
+    payload = {
+        "timestamp": [
+            int(base_dt.timestamp()),
+            int((base_dt + timedelta(minutes=5)).timestamp()),
+            int((base_dt + timedelta(minutes=7, seconds=31)).timestamp()),
+        ],
+        "indicators": {
+            "quote": [
+                {
+                    "open": [1220.0, 1222.0, 1225.0],
+                    "high": [1223.0, 1226.0, 1227.0],
+                    "low": [1219.0, 1221.0, 1224.0],
+                    "close": [1222.0, 1225.5, 1226.8],
+                    "volume": [10000, 12000, 500],
+                }
+            ]
+        },
+    }
+    parsed = day_trader.parse_yahoo_5m_sessions(payload, in_spec)
+    assert list(parsed.keys()) == ["2026-12-24"]
+    assert len(parsed["2026-12-24"]) == 2
+    assert parsed["2026-12-24"][1]["time_label"] == "09:25 IST"
+
+
+def test_daily_setup_scanner_rules():
+    # 20D closing-high breakout
+    closes_bo = [100.0 + i * 0.5 for i in range(25)]
+    assert "breakout_20d" in day_trader.evaluate_daily_setups_from_closes(closes_bo)
+
+    # Bull flag: strong prior surge followed by tight 5-day consolidation (>= 22 bars)
+    closes_flag = [100.0] * 7 + [102, 105, 109, 113, 118, 122, 125, 127, 128, 130] + [129.0, 130.0, 129.5, 130.2, 130.1]
+    assert "bull_flag" in day_trader.evaluate_daily_setups_from_closes(closes_flag)
+
+    # Oversold bounce: fell hard into RSI < 30, then bounced up on latest session
+    closes_ob = [150.0 - i * 3.0 for i in range(24)] + [83.0]
+    assert "oversold_bounce" in day_trader.evaluate_daily_setups_from_closes(closes_ob)
+
+
+def test_entry_exit_timemachine_and_fan_chart_india_and_us(monkeypatch):
+    in_spec = day_trader.market_spec("RELIANCE.NS")
+    sessions = _make_synthetic_sessions(spec=in_spec, n_days=25, base_price=1200.0)
+    monkeypatch.setattr(day_trader, "fetch_5m_sessions", lambda sym, range_str="5d": (sessions, in_spec, "mock"))
+
+    plan = day_trader.analyze_entry_and_build_plan("RELIANCE", stop_rule="or-mid", target_spec="2R")
+    assert plan["symbol"] == "RELIANCE.NS"
+    assert plan["market"] == "IN"
+    assert plan["entry_status"] == "TRIGGERED"
+    assert plan["entry_price"] > plan["or_high"]
+    assert plan["stop_price"] < plan["entry_price"]
+    assert plan["reward_risk"] == 2.0
+
+    # ATR stop & too-tight stop refusal
+    plan_atr = day_trader.analyze_entry_and_build_plan("RELIANCE", stop_rule="atr:1.5", target_spec="1.5R")
+    assert plan_atr["stop_price"] < plan_atr["entry_price"]
+    with pytest.raises(ValueError, match="0.05%"):
+        day_trader.analyze_entry_and_build_plan(
+            "RELIANCE",
+            stop_rule=f"price:{plan['entry_price'] - 0.10:.2f}",
+            custom_entry=plan["entry_price"],
+        )
+
+    # 10,000-replay Time Machine + Fan Chart PNG
+    tm = day_trader.run_time_machine_from_sessions(
+        symbol="RELIANCE.NS",
+        sessions=sessions,
+        spec=in_spec,
+        entry=plan["entry_price"],
+        stop=plan["stop_price"],
+        target=plan["target_price"],
+        entry_min=plan["entry_min"],
+        plan_date=plan["session_date"],
+        stop_rule="or-mid",
+        target_r=2.0,
+        replays=2000,
+    )
+    assert tm["sessions_used"] == 24
+    assert abs((tm["target_first_pct"] + tm["stop_first_pct"] + tm["neither_pct"]) - 100.0) <= 0.3
+    assert tm["hist_fired"] >= 1
+    assert len(tm["bands"]["p50"]) == len(tm["time_labels"])
+
+    png_buf = charts.generate_timemachine_fan_chart(tm)
+    assert png_buf.read(8) == b"\x89PNG\r\n\x1a\n"
+
+
+def test_budget_sizer_risk_guardrails_and_price_alerts(isolated_db, authorized_user, monkeypatch):
+    uid = authorized_user
+    cfg = database.update_trader_config(
+        uid,
+        budget_inr=100000.0,
+        max_loss_inr=1500.0,
+        cash_buffer_pct=10.0,
+        max_position_pct=35.0,
+        min_reward_risk=1.5,
+        max_trades_per_day=2,
+    )
+    plan = database.save_trader_plan(
+        telegram_user_id=uid,
+        symbol="RELIANCE.NS",
+        market="IN",
+        session_date="2026-12-24",
+        setup_type="orb",
+        entry_price=1250.0,
+        stop_price=1235.0,   # Rs 15 risk/sh -> 1500/15 = 100 shares, capped by 35% pos cap (35000/1250 = 28 shares)
+        stop_rule="or-mid",
+        target_price=1280.0, # 2.0R
+        target_r=2.0,
+        risk_per_share=15.0,
+        reward_risk=2.0,
+    )
+    res_pass = day_trader.size_and_check_risk(plan=plan, cfg=cfg, today_orders=[])
+    assert res_pass["verdict"] == "PASS"
+    assert res_pass["qty"] == 28
+    assert res_pass["limiting_factor"] == "max_position_pct"
+
+    # Log order and check duplicate + max_loss BLOCK
+    database.add_paper_order(
+        telegram_user_id=uid,
+        symbol="RELIANCE.NS",
+        market="IN",
+        qty=28,
+        entry_price=1250.0,
+        stop_loss=1235.0,
+        take_profit=1280.0,
+        max_loss_amount=res_pass["max_loss_at_stop"],
+        reward_risk=2.0,
+        trade_date="2026-12-24",
+    )
+    res_dup = day_trader.size_and_check_risk(plan=plan, cfg=cfg, today_orders=database.get_paper_orders(uid, "2026-12-24"))
+    assert res_dup["verdict"] == "BLOCK"
+    assert any("Duplicate" in b for b in res_dup["blocks"])
+
+    # Price Alerts trigger once and deactivate cleanly
+    database.add_price_alert(telegram_user_id=uid, symbol="RELIANCE.NS", rule_type="target", target_value=1280.0, label="2R")
+    database.add_price_alert(telegram_user_id=uid, symbol="TCS.NS", rule_type="stop", target_value=2450.0, label="SL")
+    monkeypatch.setattr(
+        day_trader,
+        "fetch_live_price",
+        lambda sym: (1285.0, 1250.0, "mock") if sym == "RELIANCE.NS" else (2480.0, 2500.0, "mock"),
+    )
+    notifs = day_trader.evaluate_due_price_alerts()
+    assert len(notifs) == 1
+    assert notifs[0][0] == uid and "RELIANCE.NS" in notifs[0][1]
+    remaining = database.get_active_price_alerts(uid)
+    assert [a.symbol for a in remaining] == ["TCS.NS"]
+
+
+def test_daytrade_telegram_handlers_end_to_end(isolated_db, authorized_user, monkeypatch):
+    uid = authorized_user
+    in_spec = day_trader.market_spec("RELIANCE.NS")
+    sessions = _make_synthetic_sessions(spec=in_spec, n_days=22, base_price=1200.0)
+    monkeypatch.setattr(day_trader, "fetch_5m_sessions", lambda sym, range_str="5d": (sessions, in_spec, "mock"))
+    monkeypatch.setattr(handlers, "fetch_live_price", lambda sym: (1254.0, 1240.0, "mock"))
+    monkeypatch.setattr(day_trader, "fetch_live_price", lambda sym: (1254.0, 1240.0, "mock"))
+
+    def _mk_upd():
+        status_msg = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        msg = SimpleNamespace(reply_text=AsyncMock(return_value=status_msg), reply_photo=AsyncMock())
+        return SimpleNamespace(effective_user=SimpleNamespace(id=uid), effective_message=msg), status_msg
+
+    # /daytrade opens hub
+    upd_hub, _ = _mk_upd()
+    asyncio.run(handlers.daytrade_command(upd_hub, SimpleNamespace(args=[], user_data={})))
+    assert "Day-Trader Hub" in upd_hub.effective_message.reply_text.call_args.args[0]
+
+    # /tradeplan RELIANCE saves plan in DB
+    upd_plan, st_plan = _mk_upd()
+    asyncio.run(handlers.tradeplan_command(upd_plan, SimpleNamespace(args=["RELIANCE"], user_data={})))
+    assert "RELIANCE.NS" in st_plan.edit_text.call_args.args[0]
+    assert database.get_latest_trader_plan(uid, "RELIANCE.NS") is not None
+
+    # /timemachine RELIANCE sends Fan Chart photo
+    upd_tm, _ = _mk_upd()
+    asyncio.run(handlers.timemachine_command(upd_tm, SimpleNamespace(args=["RELIANCE"], user_data={})))
+    assert upd_tm.effective_message.reply_photo.await_count == 1
+    assert "10,000 Replays" in upd_tm.effective_message.reply_photo.call_args.kwargs["caption"]
+
+    # /risk + /alert plan
+    upd_risk, _ = _mk_upd()
+    asyncio.run(handlers.risk_command(upd_risk, SimpleNamespace(args=[], user_data={})))
+    assert "Verdict:" in upd_risk.effective_message.reply_text.call_args.args[0]
+
+    upd_al, _ = _mk_upd()
+    asyncio.run(handlers.alert_command(upd_al, SimpleNamespace(args=["plan"], user_data={})))
+    assert len(database.get_active_price_alerts(uid)) == 2

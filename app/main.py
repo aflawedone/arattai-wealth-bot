@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI, Header, HTTPException, Request
 from telegram import BotCommand, Update
 from telegram.constants import ParseMode
@@ -20,6 +21,7 @@ from telegram.ext import Application
 from app.config import settings
 from app.database import check_db_health, get_active_holdings, get_all_authorized_users, init_db
 from app.handlers import register_handlers
+from app.services.day_trader import evaluate_due_price_alerts, market_clock_summary
 from app.services.market_data import (
     currency_symbol_for_ticker,
     fetch_finnhub_news,
@@ -38,6 +40,13 @@ DEFAULT_TARGET_PCT = 15.0
 
 BOT_COMMANDS = [
     BotCommand("start", "Open interactive menu & command guide"),
+    BotCommand("daytrade", "Day-Trader Hub (Scanner, Plan, Time Machine, Risk, Alerts)"),
+    BotCommand("scan", "Scan India/US setups or Opening-Range Breakouts"),
+    BotCommand("tradeplan", "Build Opening-Range entry, stop loss & 2R target plan"),
+    BotCommand("timemachine", "10,000-replay Monte Carlo + 60D backtest fan chart"),
+    BotCommand("risk", "Position sizer & PASS/BLOCK risk check"),
+    BotCommand("alert", "Set live stop, target & pct price alerts"),
+    BotCommand("paper", "View paper day-trade bracket order ledger"),
     BotCommand("indices", "Live BSE Sensex, Nifty 50 & Nasdaq points/comparison"),
     BotCommand("search", "Search company, points growth/loss & day comparison"),
     BotCommand("predict", "Forecast & dark-mode chart (e.g. /predict TCS)"),
@@ -49,6 +58,8 @@ BOT_COMMANDS = [
     BotCommand("buy", "Log holding (e.g. /buy INFY.NS 20 1520 2024-06-10)"),
     BotCommand("portfolio", "View live holdings, P&L & holding days"),
     BotCommand("tax", "Post-Budget 2024 STCG/LTCG & FD tax calculator"),
+    BotCommand("earnings", "US SEC EDGAR quarterly revenue & EPS summary"),
+    BotCommand("pelosi", "Congress STOCK Act PTR trade disclosures"),
     BotCommand("users", "Manage authorized family users (owner only)"),
 ]
 
@@ -164,6 +175,28 @@ async def send_daily_morning_briefing(ptb_app: Optional[Application]) -> None:
             logger.error("Failed to send morning briefing to user_id=%s: %s", uid, exc)
 
 
+async def check_and_push_price_alerts(ptb_app: Optional[Application]) -> None:
+    """Check active user price alerts during India/US market hours and push Telegram notifications."""
+    if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN:
+        return
+    clock = market_clock_summary()
+    if not (clock["india_open"] or clock["us_open"]):
+        return
+    try:
+        notifications = await asyncio.to_thread(evaluate_due_price_alerts)
+        for uid, msg_html in notifications:
+            try:
+                await ptb_app.bot.send_message(
+                    chat_id=uid,
+                    text=msg_html,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as exc:
+                logger.warning("Failed to deliver price alert to user_id=%s: %s", uid, exc)
+    except Exception as exc:
+        logger.debug("Price alert evaluation cycle failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize DB, Telegram Application (webhook mode), and 09:00 AM IST APScheduler."""
@@ -206,8 +239,15 @@ async def lifespan(app: FastAPI):
         id="daily_morning_briefing",
         replace_existing=True,
     )
+    scheduler.add_job(
+        check_and_push_price_alerts,
+        trigger=IntervalTrigger(minutes=5),
+        args=[ptb_app],
+        id="day_trader_price_alerts",
+        replace_existing=True,
+    )
     scheduler.start()
-    logger.info("APScheduler started (Mon-Fri 09:00 %s).", settings.TIMEZONE)
+    logger.info("APScheduler started (Mon-Fri 09:00 %s + market-hours price alerts).", settings.TIMEZONE)
 
     db_ok, _, db_err = await asyncio.to_thread(check_db_health)
     app.state.ptb_app = ptb_app
