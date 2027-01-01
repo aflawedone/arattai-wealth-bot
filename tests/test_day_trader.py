@@ -345,7 +345,7 @@ def test_simplified_menus_and_manual_first_callbacks(isolated_db, authorized_use
     # Row 0 must be a single full-width ("long") tutorial button at the top
     assert len(start_markup.inline_keyboard[0]) == 1
     assert start_markup.inline_keyboard[0][0].callback_data == "menu:tutorial"
-    assert "Tutorial" in start_markup.inline_keyboard[0][0].text
+    assert start_markup.inline_keyboard[0][0].text == "🎓 Basics"
     assert {"menu:tutorial", "menu:markets", "menu:invest", "menu:portfolio", "menu:guide"}.issubset(set(start_cbs))
 
     # 2. Submenus & Day-Trader Studio route feature buttons through guide:*

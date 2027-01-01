@@ -142,7 +142,7 @@ def _main_menu_keyboard(mode: str = "beginner") -> InlineKeyboardMarkup:
     """Adaptive main dashboard: Guided Beginner view vs Pro Modular Workstation (tutorial always at top)."""
     top_tutorial_row = [
         InlineKeyboardButton(
-            "🎓 Beginner Tutorial: Stocks, ETFs, FD/RD & Bot",
+            "🎓 Basics",
             callback_data="menu:tutorial",
         )
     ]
@@ -517,7 +517,7 @@ def _build_start_text(
         lines.extend(
             [
                 "",
-                "🎓 <b>New to Investing?</b> Tap the top <b>Beginner Tutorial</b> button (or type <code>/tutorial</code>) to learn Stocks, Trading, ETFs, FD &amp; RD step-by-step.",
+                "🎓 <b>New to Investing?</b> Tap the top <b>Basics</b> button (or type <code>/tutorial</code>) to learn Stocks, Trading, ETFs, FD &amp; RD step-by-step.",
                 "👇 <b>Tap any button below</b> — every function shows a quick <b>How-To Manual</b> first before running!",
                 "<i>Or just type any company name (like</i> <code>Reliance</code> <i>or</i> <code>Tesla</code><i>) for instant NSE + BSE prices &amp; animation.</i>",
                 "",
