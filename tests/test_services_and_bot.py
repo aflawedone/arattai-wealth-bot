@@ -755,3 +755,65 @@ def test_sensex_and_nasdaq_indices_and_search(isolated_db, authorized_user, monk
     idx_text = idx_status.edit_text.call_args.args[0]
     assert "BSE Sensex" in idx_text and "82,179.20 pts" in idx_text
     assert "Nasdaq Composite" in idx_text and "25,187.15 pts" in idx_text
+
+
+def test_daily_briefing_reliability_catchup_and_command(isolated_db, authorized_user, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    # 1. Atomic DB lock prevents duplicate briefings on the same date & release allows retry
+    assert database.has_daily_briefing_sent("2027-01-02") is False
+    assert database.try_claim_daily_briefing("2027-01-02") is True
+    assert database.try_claim_daily_briefing("2027-01-02") is False
+    assert database.has_daily_briefing_sent("2027-01-02") is True
+    database.release_daily_briefing("2027-01-02")
+    assert database.try_claim_daily_briefing("2027-01-02") is True
+
+    # 2. Scheduler job is 7 days daily at 09:00 IST with 3600s misfire grace time
+    with TestClient(main.app) as client:
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        assert "briefing_sent_today" in r_health.json()
+        job = main.app.state.scheduler.get_job("daily_morning_briefing")
+        assert job is not None
+        assert job.misfire_grace_time == 3600
+        assert "mon-fri" not in str(job.trigger)
+        assert "hour='9', minute='0'" in str(job.trigger)
+
+    # 3. Cold-sleep catch-up sends once when IST >= 09:00 and skips duplicates cleanly
+    monkeypatch.setattr(main, "settings", SimpleNamespace(TELEGRAM_BOT_TOKEN="fake:token", TIMEZONE="Asia/Kolkata"))
+    monkeypatch.setattr(main, "fetch_live_price", lambda sym: (25000.0, 24900.0, "mock"))
+    monkeypatch.setattr(main, "fetch_gold_silver_rates", lambda: {"goldbees_price": 62.5, "silverbees_price": 88.2})
+    monkeypatch.setattr(main, "fetch_finnhub_news", lambda category="general", limit=2: ([], "mock"))
+    monkeypatch.setattr(main, "get_all_authorized_users", lambda: [{"user_id": authorized_user, "label": "Owner"}])
+
+    fake_sat = datetime(2027, 1, 2, 10, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake_sat if tz is not None else fake_sat.replace(tzinfo=None)
+
+    monkeypatch.setattr(main, "datetime", _FixedDatetime)
+    database.release_daily_briefing("2027-01-02")
+
+    sent_msgs: list[tuple[int, str]] = []
+
+    async def _fake_send_message(chat_id, text, parse_mode=None):
+        sent_msgs.append((chat_id, text))
+
+    fake_ptb = SimpleNamespace(bot=SimpleNamespace(send_message=_fake_send_message))
+    app_state = SimpleNamespace(briefing_sent_date=None, briefing_lock=asyncio.Lock())
+
+    assert asyncio.run(main.maybe_catchup_morning_briefing(fake_ptb, app_state=app_state)) is True
+    assert len(sent_msgs) == 1
+    assert sent_msgs[0][0] == authorized_user
+    assert "Weekend Summary" in sent_msgs[0][1]
+    assert asyncio.run(main.maybe_catchup_morning_briefing(fake_ptb, app_state=app_state)) is False
+    assert asyncio.run(main.send_daily_morning_briefing(fake_ptb, app_state=app_state)) == 0
+    assert len(sent_msgs) == 1
+
+    # 4. /briefing command works on demand
+    br_upd, br_status = _make_update(authorized_user)
+    asyncio.run(handlers.briefing_command(br_upd, SimpleNamespace(args=[], user_data={})))
+    assert "Daily Briefing" in br_status.edit_text.call_args.args[0]
+

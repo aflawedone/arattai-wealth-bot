@@ -1,0 +1,17 @@
+name: Daily 9 AM IST Briefing Wakeup
+
+on:
+  schedule:
+    # 03:28 UTC = 08:58 IST, 03:35 UTC = 09:05 IST (every day)
+    # Wakes up Render free tier and lets /health trigger missed-briefing catch-up cleanly
+    - cron: "28 3 * * *"
+    - cron: "35 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-and-trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render service and trigger daily briefing catch-up
+        run: |
+          curl -fsS --retry 3 --retry-delay 10 --max-time 90 https://arth-ai-wealth-bot.onrender.com/health

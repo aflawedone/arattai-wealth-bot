@@ -19,7 +19,15 @@ from telegram.constants import ParseMode
 from telegram.ext import Application
 
 from app.config import settings
-from app.database import check_db_health, get_active_holdings, get_all_authorized_users, init_db
+from app.database import (
+    check_db_health,
+    get_active_holdings,
+    get_all_authorized_users,
+    has_daily_briefing_sent,
+    init_db,
+    release_daily_briefing,
+    try_claim_daily_briefing,
+)
 from app.handlers import register_handlers
 from app.services.day_trader import evaluate_due_price_alerts, market_clock_summary
 from app.services.market_data import (
@@ -42,6 +50,7 @@ BOT_COMMANDS = [
     BotCommand("start", "Open interactive menu & command guide"),
     BotCommand("tutorial", "Step-by-step tutorial: Stocks, Trading, ETFs, FD/RD & Bot"),
     BotCommand("mode", "Switch Beginner Guided Mode <-> Pro Modular Cockpit"),
+    BotCommand("briefing", "Fetch today's 09:00 AM IST market & portfolio briefing"),
     BotCommand("daytrade", "Day-Trader Hub (Scanner, Plan, Time Machine, Risk, Alerts)"),
     BotCommand("scan", "Scan India/US setups or Opening-Range Breakouts"),
     BotCommand("tradeplan", "Build Opening-Range entry, stop loss & 2R target plan"),
@@ -70,9 +79,11 @@ def build_morning_briefing_text(telegram_user_id: Optional[int] = None) -> str:
     """Compile daily 09:00 AM IST global cues, Gold/Silver rates, and portfolio stop-loss/target alerts."""
     now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
     lines = [
-        f"☀️ <b>Arth-AI Morning Briefing — {now_ist.strftime('%a, %d %b %Y')} (09:00 IST)</b>\n",
-        "<b>Global &amp; Indian Market Cues:</b>",
+        f"☀️ <b>Arth-AI Daily Briefing — {now_ist.strftime('%a, %d %b %Y')} (09:00 IST)</b>",
     ]
+    if now_ist.weekday() >= 5:
+        lines.append("🗓 <i>Weekend Summary — Equity markets closed today (latest close shown).</i>")
+    lines.append("\n<b>Global &amp; Indian Market Cues:</b>")
 
     cues = [
         ("^NSEI", "Nifty 50", ""),
@@ -152,17 +163,34 @@ def build_morning_briefing_text(telegram_user_id: Optional[int] = None) -> str:
     return "\n".join(lines)
 
 
-async def send_daily_morning_briefing(ptb_app: Optional[Application]) -> None:
-    """Scheduled APScheduler job sending the 09:00 AM IST briefing to all authorized users."""
+async def send_daily_morning_briefing(
+    ptb_app: Optional[Application],
+    *,
+    force: bool = False,
+    app_state: Any = None,
+) -> int:
+    """Send the daily 09:00 AM IST briefing to all authorized users (exactly once per date unless force=True)."""
     if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN:
         logger.info("Skipping scheduled morning briefing: Telegram bot not configured.")
-        return
+        return 0
+
+    now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
+    today_ist = now_ist.date().isoformat()
 
     recipients = await asyncio.to_thread(get_all_authorized_users)
     if not recipients:
         logger.info("Skipping scheduled morning briefing: no authorized recipients configured.")
-        return
+        return 0
 
+    if not force:
+        claimed = await asyncio.to_thread(try_claim_daily_briefing, today_ist)
+        if not claimed:
+            if app_state is not None:
+                app_state.briefing_sent_date = today_ist
+            logger.debug("Morning briefing already sent/claimed for %s; skipping duplicate.", today_ist)
+            return 0
+
+    sent_count = 0
     for user in recipients:
         uid = user["user_id"]
         try:
@@ -172,13 +200,55 @@ async def send_daily_morning_briefing(ptb_app: Optional[Application]) -> None:
                 text=text,
                 parse_mode=ParseMode.HTML,
             )
+            sent_count += 1
             logger.info("Daily 09:00 IST morning briefing sent to user_id=%s.", uid)
         except Exception as exc:
             logger.error("Failed to send morning briefing to user_id=%s: %s", uid, exc)
 
+    if sent_count > 0:
+        if app_state is not None:
+            app_state.briefing_sent_date = today_ist
+    elif not force:
+        await asyncio.to_thread(release_daily_briefing, today_ist)
+    return sent_count
 
-async def check_and_push_price_alerts(ptb_app: Optional[Application]) -> None:
-    """Check active user price alerts during India/US market hours and push Telegram notifications."""
+
+async def maybe_catchup_morning_briefing(ptb_app: Optional[Application], app_state: Any = None) -> bool:
+    """If current IST time is >= 09:00 AM and today's briefing hasn't sent yet (e.g. cold sleep), send it once."""
+    if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN:
+        return False
+
+    now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
+    if now_ist.hour < 9:
+        return False
+
+    today_ist = now_ist.date().isoformat()
+    if app_state is not None and getattr(app_state, "briefing_sent_date", None) == today_ist:
+        return False
+
+    lock = getattr(app_state, "briefing_lock", None) if app_state is not None else None
+
+    async def _attempt() -> bool:
+        if app_state is not None and getattr(app_state, "briefing_sent_date", None) == today_ist:
+            return False
+        already_sent = await asyncio.to_thread(has_daily_briefing_sent, today_ist)
+        if already_sent:
+            if app_state is not None:
+                app_state.briefing_sent_date = today_ist
+            return False
+        count = await send_daily_morning_briefing(ptb_app, app_state=app_state)
+        return count > 0
+
+    if lock is not None:
+        async with lock:
+            return await _attempt()
+    return await _attempt()
+
+
+async def check_and_push_price_alerts(ptb_app: Optional[Application], app_state: Any = None) -> None:
+    """Periodic 5-minute safeguard: catch up any missed 09:00 IST briefing and push due price alerts."""
+    await maybe_catchup_morning_briefing(ptb_app, app_state=app_state)
+
     if ptb_app is None or not settings.TELEGRAM_BOT_TOKEN:
         return
     clock = market_clock_summary()
@@ -233,35 +303,48 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("TELEGRAM_BOT_TOKEN not set; running FastAPI health/API server without active bot token.")
 
+    db_ok, _, db_err = await asyncio.to_thread(check_db_health)
+    app.state.ptb_app = ptb_app
+    app.state.webhook_registered = webhook_registered
+    app.state.webhook_error = webhook_error
+    app.state.db_health_cache = (db_ok, "PostgreSQL (Neon)" if settings.DATABASE_IS_CONFIGURED else "SQLite (Local)", db_err)
+    app.state.db_health_checked_at = datetime.now(ZoneInfo(settings.TIMEZONE))
+    app.state.briefing_lock = asyncio.Lock()
+    app.state.briefing_sent_date = None
+
     scheduler = AsyncIOScheduler(timezone=settings.TIMEZONE)
     scheduler.add_job(
         send_daily_morning_briefing,
-        trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=0, timezone=settings.TIMEZONE),
+        trigger=CronTrigger(hour=9, minute=0, timezone=settings.TIMEZONE),
         args=[ptb_app],
+        kwargs={"app_state": app.state},
         id="daily_morning_briefing",
+        misfire_grace_time=3600,
+        coalesce=True,
         replace_existing=True,
     )
     scheduler.add_job(
         check_and_push_price_alerts,
         trigger=IntervalTrigger(minutes=5),
         args=[ptb_app],
+        kwargs={"app_state": app.state},
         id="day_trader_price_alerts",
+        coalesce=True,
         replace_existing=True,
     )
     scheduler.start()
-    logger.info("APScheduler started (Mon-Fri 09:00 %s + market-hours price alerts).", settings.TIMEZONE)
-
-    db_ok, _, db_err = await asyncio.to_thread(check_db_health)
-    app.state.ptb_app = ptb_app
     app.state.scheduler = scheduler
-    app.state.webhook_registered = webhook_registered
-    app.state.webhook_error = webhook_error
-    app.state.db_health_cache = (db_ok, "PostgreSQL (Neon)" if settings.DATABASE_IS_CONFIGURED else "SQLite (Local)", db_err)
-    app.state.db_health_checked_at = datetime.now(ZoneInfo(settings.TIMEZONE))
+    logger.info("APScheduler started (Daily 09:00 %s w/ catch-up + market-hours price alerts).", settings.TIMEZONE)
+
+    catchup_task: Optional[asyncio.Task[Any]] = None
+    if ptb_app is not None and settings.TELEGRAM_BOT_TOKEN:
+        catchup_task = asyncio.create_task(maybe_catchup_morning_briefing(ptb_app, app_state=app.state))
 
     try:
         yield
     finally:
+        if catchup_task is not None and not catchup_task.done():
+            catchup_task.cancel()
         if scheduler.running:
             scheduler.shutdown(wait=False)
         if ptb_app is not None:
@@ -288,8 +371,9 @@ async def root() -> dict[str, str]:
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health(db: bool = False) -> dict[str, Any]:
-    """UptimeRobot keep-alive and Render healthcheck endpoint (throttles Neon DB probes to preserve free CU-hrs)."""
+    """UptimeRobot/cron keep-alive and Render healthcheck endpoint (throttles Neon probes + catches missed 9 AM briefings)."""
     now_ist = datetime.now(ZoneInfo(settings.TIMEZONE))
+    today_ist = now_ist.date().isoformat()
     cached_health = getattr(app.state, "db_health_cache", None)
     checked_at = getattr(app.state, "db_health_checked_at", None)
     cache_expired = checked_at is None or (now_ist - checked_at).total_seconds() >= 21600
@@ -303,6 +387,10 @@ async def health(db: bool = False) -> dict[str, Any]:
 
     scheduler: Optional[AsyncIOScheduler] = getattr(app.state, "scheduler", None)
     ptb_app: Optional[Application] = getattr(app.state, "ptb_app", None)
+    briefing_sent_today = getattr(app.state, "briefing_sent_date", None) == today_ist
+
+    if ptb_app is not None and settings.TELEGRAM_BOT_TOKEN and now_ist.hour >= 9 and not briefing_sent_today:
+        asyncio.create_task(maybe_catchup_morning_briefing(ptb_app, app_state=app.state))
 
     return {
         "status": "ok",
@@ -313,6 +401,7 @@ async def health(db: bool = False) -> dict[str, Any]:
         "webhook_registered": bool(getattr(app.state, "webhook_registered", False)),
         "webhook_error": getattr(app.state, "webhook_error", None),
         "scheduler_running": bool(scheduler and scheduler.running),
+        "briefing_sent_today": briefing_sent_today,
         "timestamp_ist": now_ist.isoformat(),
     }
 

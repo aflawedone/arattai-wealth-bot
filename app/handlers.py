@@ -496,7 +496,7 @@ def _build_start_text(
     mode_badge = "⚡ <b>Pro Modular Cockpit</b>" if norm_mode == "pro" else "🌱 <b>Beginner Guided Mode</b>"
     lines = [
         f"<b>Arth-AI — {mode_badge}</b>",
-        f"💼 <b>Holdings:</b> {holdings_count}  |  ⏰ <b>Briefing:</b> Mon–Fri 9:00 AM IST  |  🔄 Switch: <code>/mode</code>",
+        f"💼 <b>Holdings:</b> {holdings_count}  |  ⏰ <b>Briefing:</b> Daily 9:00 AM IST  |  🔄 Switch: <code>/mode</code>",
     ]
     if not db_ok:
         lines.append(f"⚠️ <i>Storage temporarily unavailable ({_esc(db_err or 'retrying')})</i>")
@@ -3816,6 +3816,22 @@ async def guided_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await _execute_earnings(update.effective_message, parts[0])
 
 
+@authorized_only
+async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /briefing and /morning: generate and send today's 9:00 AM market & portfolio briefing on demand."""
+    _set_awaiting(context, None)
+    user_id = getattr(update.effective_user, "id", None)
+    status_msg = await update.effective_message.reply_text("☀️ Compiling today's market &amp; portfolio briefing...", parse_mode=ParseMode.HTML)
+    try:
+        from app.main import build_morning_briefing_text
+
+        text = await asyncio.to_thread(build_morning_briefing_text, user_id)
+        await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=_back_to_menu_keyboard())
+    except Exception as exc:
+        logger.exception("/briefing failed")
+        await status_msg.edit_text(f"❌ Briefing unavailable right now: {_esc(exc)}", parse_mode=ParseMode.HTML)
+
+
 def register_handlers(application: Application) -> None:
     """Attach all CommandHandlers, inline button CallbackQueryHandler, and guided text handler."""
     application.add_handler(CommandHandler("start", start_command))
@@ -3825,6 +3841,8 @@ def register_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("mode", mode_command))
     application.add_handler(CommandHandler("pro", pro_mode_command))
     application.add_handler(CommandHandler("beginner", beginner_mode_command))
+    application.add_handler(CommandHandler("briefing", briefing_command))
+    application.add_handler(CommandHandler("morning", briefing_command))
     application.add_handler(CommandHandler("indices", indices_command))
     application.add_handler(CommandHandler("sensex", indices_command))
     application.add_handler(CommandHandler("nasdaq", indices_command))

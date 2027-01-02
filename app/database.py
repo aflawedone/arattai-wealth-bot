@@ -730,3 +730,49 @@ def get_paper_orders(
             q = q.filter(TraderPaperOrder.trade_date == trade_date)
         return q.order_by(TraderPaperOrder.id.desc()).limit(limit).all()
 
+
+def has_daily_briefing_sent(date_str: str) -> bool:
+    """Return True if the daily briefing lock row exists for YYYY-MM-DD."""
+    key = f"briefing_sent:{date_str}"
+    try:
+        with get_db() as db:
+            return db.query(ApiCache.cache_key).filter(ApiCache.cache_key == key).first() is not None
+    except Exception as exc:
+        logger.debug("Briefing check skipped for %s: %s", date_str, exc)
+        return False
+
+
+def try_claim_daily_briefing(date_str: str) -> bool:
+    """Atomically claim today's morning briefing delivery slot once per calendar date."""
+    from sqlalchemy.exc import IntegrityError
+
+    key = f"briefing_sent:{date_str}"
+    now = _utcnow_naive()
+    expires = now + timedelta(days=3)
+    try:
+        with get_db() as db:
+            db.add(
+                ApiCache(
+                    cache_key=key,
+                    payload_json=json.dumps({"sent_at_utc": now.isoformat()}),
+                    expires_at=expires,
+                )
+            )
+        return True
+    except IntegrityError:
+        return False
+    except Exception as exc:
+        logger.warning("Could not claim daily briefing lock for %s: %s", date_str, exc)
+        return False
+
+
+def release_daily_briefing(date_str: str) -> None:
+    """Release today's claim if delivery failed for all recipients so the next cycle can retry."""
+    key = f"briefing_sent:{date_str}"
+    try:
+        with get_db() as db:
+            db.query(ApiCache).filter(ApiCache.cache_key == key).delete()
+    except Exception as exc:
+        logger.debug("Could not release daily briefing lock for %s: %s", date_str, exc)
+
+
